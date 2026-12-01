@@ -2688,8 +2688,18 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 			shq.prev_dollar = FALSE;
 			shq.word_start = FALSE;
 
-			/* inside a comment the value is ignored by the shell, quote it like an unquoted one */
-			quoted_macro = shell_quote_macro(selected_macro, shq.ctx == SHQ_COMMENT ? SHQ_UNQUOTED : shq.ctx);
+			if (shq.subst && shq.ctx != SHQ_COMMENT) {
+				/*
+				 * Defense in depth: validate_quoted_command_line() rejects such
+				 * command lines at config load. Inside a command substitution
+				 * the value would be parsed by a second shell, so never insert it.
+				 */
+				nm_log(NSLOG_RUNTIME_WARNING, "Warning: Macro '$%s$' is used inside or after a command substitution, its value was not inserted into the quoted command line\n", temp_buffer);
+				quoted_macro = shell_quote_macro(NULL, shq.ctx);
+			} else {
+				/* inside a comment the value is ignored by the shell, quote it like an unquoted one */
+				quoted_macro = shell_quote_macro(selected_macro, shq.ctx == SHQ_COMMENT ? SHQ_UNQUOTED : shq.ctx);
+			}
 			*output_buffer = nm_realloc(*output_buffer, out_len + strlen(quoted_macro) + 1);
 			strcat(*output_buffer, quoted_macro);
 			nm_free(quoted_macro);

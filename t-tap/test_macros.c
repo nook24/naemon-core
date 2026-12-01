@@ -342,6 +342,46 @@ static void test_shell_quoting(nagios_macros *mac)
 	RUN_MACRO_TEST("cmd $$$ARG1$", "cmd \\$'(id)'", SHELL_QUOTE_MACRO_CHARS);
 	RUN_MACRO_TEST("cmd '$$$ARG1$'", "cmd '$(id)'", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = NULL;
+
+	/*
+	 * defense in depth: even without config validation, a value is never
+	 * inserted inside (or after) a command substitution
+	 */
+	mac->argv[0] = "x; touch " INJECTION_MARKER;
+	RUN_MACRO_TEST("echo `echo $ARG1$`", "echo `echo ''`", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("echo \"`echo $ARG1$`\"", "echo \"`echo `\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("echo `echo '$ARG1$'`", "echo `echo ''`", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("echo $$(echo $ARG1$)", "echo $(echo '')", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("echo \"$${X:-$ARG1$}\"", "echo \"${X:-}\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("echo `date` $ARG1$", "echo `date` ''", SHELL_QUOTE_MACRO_CHARS);
+	/* a macro in front of the substitution is inserted as usual */
+	RUN_MACRO_TEST("echo $ARG1$ `date`", "echo 'x; touch " INJECTION_MARKER "' `date`", SHELL_QUOTE_MACRO_CHARS);
+	{
+		const char *subst_tpls[] = {
+			"echo `echo $ARG1$`", "echo \"`echo $ARG1$`\"", "echo `echo \"$ARG1$\"`",
+			"echo `echo '$ARG1$'`", "echo $$(echo $ARG1$)", "echo \"$$(echo $ARG1$)\"",
+			"echo $$(echo `echo $ARG1$`)", "echo $${X:-$ARG1$}", "echo $$((1+$ARG1$))",
+		};
+		const char *subst_values[] = {
+			"x; touch " INJECTION_MARKER, "x`touch " INJECTION_MARKER "`", "$(touch " INJECTION_MARKER ")",
+			"x' ; touch " INJECTION_MARKER " ; '", "x\" ; touch " INJECTION_MARKER " ; \"", "\\`touch " INJECTION_MARKER "\\`",
+		};
+		unsigned int k, l;
+		unlink(INJECTION_MARKER);
+		for (k = 0; k < sizeof(subst_tpls) / sizeof(subst_tpls[0]); k++) {
+			for (l = 0; l < sizeof(subst_values) / sizeof(subst_values[0]); l++) {
+				char *expanded = NULL, *ignored;
+				mac->argv[0] = (char *)subst_values[l];
+				process_macros_r(mac, (char *)subst_tpls[k], &expanded, SHELL_QUOTE_MACRO_CHARS);
+				ignored = run_shell(expanded);
+				free(ignored);
+				ok(access(INJECTION_MARKER, F_OK) != 0, "no injection via substitution: %s with '%s' -> %s", subst_tpls[k], subst_values[l], expanded);
+				unlink(INJECTION_MARKER);
+				nm_free(expanded);
+			}
+		}
+	}
+	mac->argv[0] = NULL;
 	/* escaped dollars and unknown macros are template text */
 	RUN_MACRO_TEST("cmd $$ $IDONOTEXIST$", "cmd $ $IDONOTEXIST$", SHELL_QUOTE_MACRO_CHARS);
 	/* $USERn$ macros are quoted as well, as path prefix they stay one word */
