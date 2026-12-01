@@ -2509,10 +2509,12 @@ int validate_quoted_command_line(const char *command_line, char **error)
 			 * A single '$' always starts a macro, so an unescaped $(, $(( or ${
 			 * pairs with the '$' of the next macro and silently swallows it,
 			 * e.g. "$(cmd) $HOSTADDRESS$". Macro names never start with ( or {.
+			 * Escaping it as $$( would not help: substitutions/expansions can not
+			 * be combined with macros in quoting mode (see t.subst below).
 			 */
 			if ((start[1] == '(' || start[1] == '{') && t.ctx != SHQ_COMMENT) {
 				if (error)
-					nm_asprintf(error, "it contains an unescaped '$%c' which swallows the following macro ('%.*s'), write '$$%c' for a literal '$%c'", start[1], (int)(end - start + 1), start, start[1], start[1]);
+					nm_asprintf(error, "it contains '$%c' which swallows the following macro ('%.*s'). Command substitutions and parameter expansions can not be combined with macros when quote_macros is enabled, move this logic into a script or set quote_macros 0", start[1], (int)(end - start + 1), start);
 				return ERROR;
 			}
 
@@ -2529,7 +2531,7 @@ int validate_quoted_command_line(const char *command_line, char **error)
 			} else {
 				if (t.subst) {
 					if (error)
-						nm_asprintf(error, "macro '%.*s' is used inside or after a command substitution or parameter expansion (`...`, $(...), ${...}), which is not supported with quote_macros", (int)(end - start + 1), start);
+						nm_asprintf(error, "macro '%.*s' is used inside or after a command substitution or parameter expansion (`...`, $(...), ${...}), which is not supported with quote_macros, move this logic into a script or set quote_macros 0", (int)(end - start + 1), start);
 					return ERROR;
 				}
 				t.escaped = FALSE;

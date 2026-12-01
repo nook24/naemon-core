@@ -1091,6 +1091,9 @@ allow_empty_hostgroup_assignment=2
 # Quoting only protects the shell started by Naemon. Commands which pass a
 # value to another shell again (e.g. "sh -c", "eval" or the remote command
 # of check_by_ssh -C) can still be exploited through that value.
+# Command substitutions and parameter expansions ($(...), ${...}, `...`)
+# can not be combined with macros in a quoted command line, naemon -v reports
+# such command lines. Move this logic into a wrapper script instead.
 # This is the default for all commands, it can be overridden per command
 # with the "quote_macros" attribute.
 #  0 = Insert macro values verbatim (default)
