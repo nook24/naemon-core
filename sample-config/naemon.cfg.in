@@ -952,6 +952,10 @@ illegal_object_name_chars=`~!$%^&*|'"<>?,()=
 # handlers, etc.  This DOES NOT affect macros used in service or
 # host check commands. Set an empty value to specify no additional
 # characters; ASCII control characters are always stripped.
+# Commands with quoted macros (see quote_command_macros and the command
+# attribute quote_macros) do NOT apply these characters: their macro values
+# are shell-quoted instead and arrive unmodified, only control characters
+# are removed. Scripts receiving such values must not rely on this filter.
 # The following macros are stripped of the characters you specify:
 #    $HOSTOUTPUT$
 #    $HOSTPERFDATA$

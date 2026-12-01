@@ -441,6 +441,18 @@ static void test_shell_quoting(nagios_macros *mac)
 	nm_free(error);
 	ok(validate_quoted_command_line("echo $${X:-$ARG1$}", &error) == ERROR && error != NULL, "macro in ${...}: %s", error);
 	nm_free(error);
+	/* an unescaped $( ${ $(( swallows the following macro */
+	ok(validate_quoted_command_line("echo $(touch /tmp/x) $HOSTADDRESS$", &error) == ERROR && error != NULL, "unescaped $( swallows macro: %s", error);
+	nm_free(error);
+	ok(validate_quoted_command_line("echo ${HOME} $ARG1$", &error) == ERROR && error != NULL, "unescaped ${ swallows macro: %s", error);
+	nm_free(error);
+	ok(validate_quoted_command_line("echo $((1+1)) $ARG1$", &error) == ERROR && error != NULL, "unescaped $(( swallows macro: %s", error);
+	nm_free(error);
+	ok(validate_quoted_command_line("echo '$(x)' $ARG1$", &error) == ERROR && error != NULL, "unescaped $( inside single quotes swallows macro as well: %s", error);
+	nm_free(error);
+	ok(validate_quoted_command_line("echo $(date)", &error) == OK, "unescaped $( without following macro is emitted verbatim");
+	ok(validate_quoted_command_line("echo $$(date) $$HOME", &error) == OK, "escaped $$( without macro is fine");
+	ok(validate_quoted_command_line("echo $ARG1$ # $(x) $ARG2$", &error) == OK, "$( inside a comment is ignored");
 }
 
 /*****************************************************************************/

@@ -2505,6 +2505,17 @@ int validate_quoted_command_line(const char *command_line, char **error)
 			const char *c;
 			int literal = FALSE;
 
+			/*
+			 * A single '$' always starts a macro, so an unescaped $(, $(( or ${
+			 * pairs with the '$' of the next macro and silently swallows it,
+			 * e.g. "$(cmd) $HOSTADDRESS$". Macro names never start with ( or {.
+			 */
+			if ((start[1] == '(' || start[1] == '{') && t.ctx != SHQ_COMMENT) {
+				if (error)
+					nm_asprintf(error, "it contains an unescaped '$%c' which swallows the following macro ('%.*s'), write '$$%c' for a literal '$%c'", start[1], (int)(end - start + 1), start, start[1], start[1]);
+				return ERROR;
+			}
+
 			/* such names can never resolve and are emitted verbatim */
 			for (c = start + 1; c < end; c++) {
 				if (*c == '\'' || *c == '"' || *c == '\\' || *c == '`') {
