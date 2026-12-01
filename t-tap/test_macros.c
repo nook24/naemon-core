@@ -33,7 +33,10 @@
 #include "naemon/macros.h"
 #include "naemon/utils.h"
 #include "naemon/nm_alloc.h"
+#include "naemon/globals.h"
+#include "lib/runcmd.h"
 #include "tap.h"
+#include <unistd.h>
 
 #define TEST_HOSTNAME "name'&%"
 #define TEST_HOSTGROUPNAME "hostgroup name'&%"
@@ -211,6 +214,236 @@ static void test_ondemand_macros(nagios_macros *mac)
 }
 
 /*****************************************************************************/
+/*                        Shell quoting of macros                            */
+/*****************************************************************************/
+
+#define INJECTION_MARKER "/tmp/naemon-test-macros-injected"
+
+/* run cmd through /bin/sh and return its stdout */
+static char *run_shell(const char *cmd)
+{
+	char buf[4096];
+	size_t len = 0, n;
+	FILE *fp = popen(cmd, "r");
+
+	if (fp == NULL)
+		return strdup("<popen failed>");
+	while (len < sizeof(buf) - 1 && (n = fread(buf + len, 1, sizeof(buf) - 1 - len, fp)) > 0)
+		len += n;
+	buf[len] = 0;
+	pclose(fp);
+	return strdup(buf);
+}
+
+static char *strip_ctrl(const char *in)
+{
+	char *out = strdup(in), *o = out;
+	for (; *in; in++) {
+		if ((unsigned char)*in >= 0x20 && *in != 0x7f)
+			*o++ = *in;
+	}
+	*o = 0;
+	return out;
+}
+
+/*
+ * Expands $ARG1$ = value inside the template with shell quoting and makes
+ * sure that both /bin/sh and naemons own command splitter see exactly the
+ * value (without control chars) as data, enclosed by prefix and suffix.
+ */
+static void check_quoted_roundtrip(nagios_macros *mac, const char *tpl, const char *prefix, const char *value, const char *suffix)
+{
+	char *output = NULL, *clean, *expected_arg, *expected_sh, *got;
+	char *argv[256], *env[256];
+	int argc = 0, envc = 0, flags;
+
+	mac->argv[0] = (char *)value;
+	process_macros_r(mac, (char *)tpl, &output, SHELL_QUOTE_MACRO_CHARS);
+	mac->argv[0] = NULL;
+
+	clean = strip_ctrl(value);
+	nm_asprintf(&expected_arg, "%s%s%s", prefix, clean, suffix);
+	nm_asprintf(&expected_sh, "[%s]", expected_arg);
+
+	got = run_shell(output);
+	ok(strcmp(got, expected_sh) == 0, "sh: template %s, value '%s' -> cmd %s -> '%s' == '%s'", tpl, value, output, got, expected_sh);
+	free(got);
+
+	flags = runcmd_cmd2strv(output, &argc, argv, &envc, env);
+	if (flags) {
+		/* runcmd_open() would hand this to /bin/sh, which is tested above */
+		ok(1, "runcmd: cmd %s is executed via /bin/sh (flags %d)", output, flags);
+	} else {
+		ok(argc == 3 && strcmp(argv[2], expected_arg) == 0, "runcmd: cmd %s -> argc %d, argv[2] '%s' == '%s'", output, argc, argc > 2 ? argv[2] : "", expected_arg);
+	}
+	if (argc > 0)
+		free(argv[0]);
+	free(env[0]);
+
+	free(clean);
+	free(expected_arg);
+	free(expected_sh);
+	nm_free(output);
+}
+
+static void test_shell_quoting(nagios_macros *mac)
+{
+	char *output;
+	char *error = NULL;
+	unsigned int i, j;
+	command cmd = { 0 };
+	const char *values[] = {
+		"", "simple", "a b", "a;b", "a|b&c>d<e", "$(touch " INJECTION_MARKER ")",
+		"`touch " INJECTION_MARKER "`", "a'b", "a\"b", "a\\", "\\'",
+		"x\\' ; touch " INJECTION_MARKER " ; '", "x\" ; touch " INJECTION_MARKER " ; \"",
+		"$HOME", "*", "~root", "-n", "a\nb\tc", "'\"'\"'", "\\\"\\$",
+		"(touch " INJECTION_MARKER ")", "{HOME}", "{X:=$(touch " INJECTION_MARKER ")}",
+		"!!", "a!b", "%s%n", "\\n\\t", " lead", "trail ", "a  b",
+		"'\\''", "'\\'' ; touch " INJECTION_MARKER " ; '\\''",
+	};
+	const struct {
+		const char *tpl, *prefix, *suffix;
+	} templates[] = {
+		{ "printf '[%s]' $ARG1$", "", "" },
+		{ "printf '[%s]' x$ARG1$y", "x", "y" },
+		{ "printf '[%s]' 'x$ARG1$y'", "x", "y" },
+		{ "printf '[%s]' \"x$ARG1$y\"", "x", "y" },
+		{ "printf '[%s]' 'x'\"$ARG1$\"'y'", "x", "y" },
+		/* a literal $ ($$) directly in front of a macro must stay literal */
+		{ "printf '[%s]' $$$ARG1$", "$", "" },
+		{ "printf '[%s]' \"$$$ARG1$\"", "$", "" },
+		{ "printf '[%s]' '$$$ARG1$'", "$", "" },
+		/* the classic '\'' idiom in the template around a macro */
+		{ "printf '[%s]' 'it'\\''s $ARG1$'", "it's ", "" },
+		{ "printf '[%s]' 'a'\\''$ARG1$'\\''b'", "a'", "'b" },
+	};
+
+	unlink(INJECTION_MARKER);
+
+	/* exact output per context */
+	mac->argv[0] = "a'b\\c";
+	RUN_MACRO_TEST("cmd $ARG1$", "cmd 'a'\"'\"'b'\"\\\\\"'c'", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd '$ARG1$'", "cmd 'a'\"'\"'b'\"\\\\\"'c'", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd \"$ARG1$\"", "cmd \"a'b\\\\c\"", SHELL_QUOTE_MACRO_CHARS);
+	mac->argv[0] = "$x`y\"";
+	RUN_MACRO_TEST("cmd \"$ARG1$\"", "cmd \"\\$x\\`y\\\"\"", SHELL_QUOTE_MACRO_CHARS);
+	mac->argv[0] = "";
+	RUN_MACRO_TEST("cmd $ARG1$", "cmd ''", SHELL_QUOTE_MACRO_CHARS);
+	mac->argv[0] = NULL;
+	RUN_MACRO_TEST("cmd $ARG1$ x", "cmd '' x", SHELL_QUOTE_MACRO_CHARS);
+	/* without the option nothing changes */
+	mac->argv[0] = "a;b";
+	RUN_MACRO_TEST("cmd $ARG1$", "cmd a;b", 0);
+	/* a template backslash must not escape the quoted value */
+	RUN_MACRO_TEST("cmd x\\$ARG1$", "cmd x'a;b'", SHELL_QUOTE_MACRO_CHARS);
+	/* a template $ directly in front of the value must not start an expansion */
+	mac->argv[0] = "(id)";
+	RUN_MACRO_TEST("cmd \"$$$ARG1$\"", "cmd \"\\$(id)\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd $$$ARG1$", "cmd \\$'(id)'", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd '$$$ARG1$'", "cmd '$(id)'", SHELL_QUOTE_MACRO_CHARS);
+	mac->argv[0] = NULL;
+	/* escaped dollars and unknown macros are template text */
+	RUN_MACRO_TEST("cmd $$ $IDONOTEXIST$", "cmd $ $IDONOTEXIST$", SHELL_QUOTE_MACRO_CHARS);
+	/* $USERn$ macros are quoted as well, as path prefix they stay one word */
+	macro_user[0] = "/usr/lib/plugins";
+	RUN_MACRO_TEST("$USER1$/check_x -H $HOSTNAME$", "'/usr/lib/plugins'/check_x -H 'name'\"'\"'&%'", SHELL_QUOTE_MACRO_CHARS);
+	/* passwords with special chars arrive unmodified */
+	macro_user[2] = "p'a$s&w\"d";
+	RUN_MACRO_TEST("cmd -p $USER3$", "cmd -p 'p'\"'\"'a$s&w\"d'", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd -p \"$USER3$\"", "cmd -p \"p'a\\$s&w\\\"d\"", SHELL_QUOTE_MACRO_CHARS);
+	/* a value containing quotes does not change the template context */
+	macro_user[1] = "'";
+	mac->argv[0] = "a b";
+	RUN_MACRO_TEST("cmd $USER2$x$USER2$ $ARG1$", "cmd ''\"'\"''x''\"'\"'' 'a b'", SHELL_QUOTE_MACRO_CHARS);
+	/* without quoting $USERn$ is inserted verbatim as before */
+	RUN_MACRO_TEST("$USER1$/check_x -p $USER3$", "/usr/lib/plugins/check_x -p p'a$s&w\"d", 0);
+	macro_user[0] = macro_user[1] = macro_user[2] = NULL;
+	mac->argv[0] = NULL;
+
+	/* /bin/sh and runcmd_cmd2strv see exactly the value */
+	for (i = 0; i < sizeof(templates) / sizeof(templates[0]); i++) {
+		for (j = 0; j < sizeof(values) / sizeof(values[0]); j++) {
+			check_quoted_roundtrip(mac, templates[i].tpl, templates[i].prefix, values[j], templates[i].suffix);
+		}
+	}
+	ok(access(INJECTION_MARKER, F_OK) != 0, "no command was injected");
+	unlink(INJECTION_MARKER);
+
+	/* $ARGn$: macros inside arguments are expanded verbatim, the whole argument is quoted */
+	cmd.name = "cmd";
+	cmd.command_line = "printf '[%s]' $ARG1$";
+	cmd.quote_macros = 1;
+	ok(command_macro_options(&cmd, 0) == SHELL_QUOTE_MACRO_CHARS, "quote_macros 1 enables quoting");
+	get_raw_command_line_r(mac, &cmd, "cmd!$HOSTNAME$ -w 1", &output, command_macro_options(&cmd, 0));
+	ok(mac->argv[0] && strcmp(mac->argv[0], TEST_HOSTNAME " -w 1") == 0, "ARG1 is expanded unquoted: '%s'", mac->argv[0]);
+	{
+		char *processed = NULL;
+		process_macros_r(mac, output, &processed, command_macro_options(&cmd, 0));
+		ok(strcmp(processed, "printf '[%s]' 'name'\"'\"'&% -w 1'") == 0, "ARG1 inserted as one argument: %s", processed);
+		nm_free(processed);
+	}
+	nm_free(output);
+	clear_argv_macros_r(mac);
+
+	/*
+	 * illegal_macro_output_chars (' & " in this test) are not stripped in
+	 * quoting mode, neither directly nor inside $ARGn$, but still without it
+	 */
+	RUN_MACRO_TEST("cmd $HOSTOUTPUT$", "cmd name%", STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd $HOSTOUTPUT$", "cmd 'name'\"'\"'&%'", STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd \"$HOSTOUTPUT$\"", "cmd \"name'&%\"", STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS);
+	get_raw_command_line_r(mac, &cmd, "cmd!$HOSTOUTPUT$", &output, STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS);
+	ok(mac->argv[0] && strcmp(mac->argv[0], "name'&%") == 0, "macro in ARG1 is not stripped in quoting mode: '%s'", mac->argv[0]);
+	nm_free(output);
+	clear_argv_macros_r(mac);
+	get_raw_command_line_r(mac, &cmd, "cmd!$HOSTOUTPUT$", &output, STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS);
+	ok(mac->argv[0] && strcmp(mac->argv[0], "name%") == 0, "macro in ARG1 is stripped without quoting mode: '%s'", mac->argv[0]);
+	nm_free(output);
+	clear_argv_macros_r(mac);
+
+	/* global default and per command override */
+	cmd.quote_macros = -1;
+	quote_command_macros = FALSE;
+	ok(command_macro_options(&cmd, STRIP_ILLEGAL_MACRO_CHARS) == STRIP_ILLEGAL_MACRO_CHARS, "global default off");
+	quote_command_macros = TRUE;
+	ok(command_macro_options(&cmd, STRIP_ILLEGAL_MACRO_CHARS) == (STRIP_ILLEGAL_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS), "global default on");
+	cmd.quote_macros = 0;
+	ok(command_macro_options(&cmd, STRIP_ILLEGAL_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS) == STRIP_ILLEGAL_MACRO_CHARS, "quote_macros 0 overrides global default");
+	quote_command_macros = FALSE;
+
+	/* validation of command line templates */
+	ok(validate_quoted_command_line("$USER1$/check_ping -H $HOSTADDRESS$ -w '$ARG1$' -c \"$ARG2$\"", &error) == OK, "valid template");
+	ok(validate_quoted_command_line("/usr/bin/printf \"%b\" \"Host: $HOSTNAME$\\n\" | /usr/bin/mail -s \"$HOSTNAME$\" $CONTACTEMAIL$", &error) == OK, "notification template with pipe is valid");
+	ok(validate_quoted_command_line("echo $$HOME '$$(x)' $ARG1$", &error) == OK, "escaped dollars and quoted substitutions are fine");
+	ok(validate_quoted_command_line("echo '$ARG1$", &error) == ERROR && error != NULL, "unbalanced single quotes: %s", error);
+	nm_free(error);
+	/* '\'' alone is no valid shell code: the backslash is literal inside single quotes */
+	ok(validate_quoted_command_line("echo '\\''", &error) == ERROR && error != NULL, "echo '\\'' is unbalanced: %s", error);
+	nm_free(error);
+	ok(validate_quoted_command_line("echo 'it'\\''s $ARG1$'", &error) == OK, "'\\'' idiom inside a single quoted string is valid");
+	/* '#' starts a comment only at the start of an unquoted word */
+	ok(validate_quoted_command_line("/bin/echo $HOSTADDRESS$ # it's a comment", &error) == OK, "quotes inside a comment are ignored");
+	ok(validate_quoted_command_line("/bin/echo $HOSTADDRESS$;# it's a comment", &error) == OK, "comment after ;");
+	ok(validate_quoted_command_line("/bin/echo a#'$ARG1$", &error) == ERROR, "# inside a word is no comment");
+	nm_free(error);
+	ok(validate_quoted_command_line("/bin/echo \\# it's $ARG1$", &error) == ERROR, "escaped # is no comment");
+	nm_free(error);
+	ok(validate_quoted_command_line("/bin/echo \"# it's $ARG1$\"", &error) == OK, "# inside double quotes is no comment");
+	mac->argv[0] = "a b";
+	RUN_MACRO_TEST("cmd $ARG1$ # it's $ARG1$", "cmd 'a b' # it's 'a b'", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd a#'$ARG1$'", "cmd a#'a b'", SHELL_QUOTE_MACRO_CHARS);
+	mac->argv[0] = NULL;
+	ok(validate_quoted_command_line("echo \"$ARG1$", &error) == ERROR && error != NULL, "unbalanced double quotes: %s", error);
+	nm_free(error);
+	ok(validate_quoted_command_line("echo `echo $ARG1$`", &error) == ERROR && error != NULL, "macro in backticks: %s", error);
+	nm_free(error);
+	ok(validate_quoted_command_line("echo \"$$(echo $ARG1$)\"", &error) == ERROR && error != NULL, "macro in $(...): %s", error);
+	nm_free(error);
+	ok(validate_quoted_command_line("echo $${X:-$ARG1$}", &error) == ERROR && error != NULL, "macro in ${...}: %s", error);
+	nm_free(error);
+}
+
+/*****************************************************************************/
 /*                             Main function                                 */
 /*****************************************************************************/
 
@@ -218,7 +451,7 @@ int main(void)
 {
 	nagios_macros *mac;
 
-	plan_tests(24);
+	plan_no_plan();
 
 	reset_variables();
 	init_environment();
@@ -227,6 +460,7 @@ int main(void)
 
 	test_escaping(mac);
 	test_ondemand_macros(mac);
+	test_shell_quoting(mac);
 
 	free(mac);
 

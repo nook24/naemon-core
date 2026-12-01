@@ -1064,6 +1064,38 @@ allow_empty_hostgroup_assignment=2
 
 
 
+# QUOTE COMMAND MACROS
+# When enabled, every macro value inserted into a command line is
+# shell-quoted according to its position in the command_line template
+# (unquoted, inside '...' or inside "..."). Macro values like $HOSTADDRESS$,
+# $HOSTNAME$, custom variables, $USERn$ or $ARGn$ can then no longer change
+# the shell syntax of the command, which prevents command injection.
+# $USERn$ used as path prefix (like $USER1$/check_ping) keeps working, 
+# but $USERn$ values must not contain shell code or own quoting anymore
+# (e.g. $USER3$='secret' must become $USER3$=secret).
+# Quoted macro values are not filtered by illegal_macro_output_chars (they
+# can not alter the command anyway), so e.g. passwords in custom variables
+# arrive unmodified. Control characters (like newlines) are always removed.
+# Note: each $ARGn$ becomes exactly one argument, so commands which rely on
+# passing several options in a single $ARGn$ (e.g. "-w 1 -c 2") must set
+# "quote_macros 0" in their command definition.
+# Quoting follows POSIX sh rules. Commands are always executed via /bin/sh
+# by Naemon, independent of the login shell of the naemon user.
+# /bin/sh must be a POSIX compatible shell (e.g.
+# dash, bash, busybox ash, ksh). Non-POSIX shells like csh, tcsh or fish as
+# /bin/sh are not supported and will break the quoting.
+# Quoting only protects the shell started by Naemon. Commands which pass a
+# value to another shell again (e.g. "sh -c", "eval" or the remote command
+# of check_by_ssh -C) can still be exploited through that value.
+# This is the default for all commands, it can be overridden per command
+# with the "quote_macros" attribute.
+#  0 = Insert macro values verbatim (default)
+#  1 = Shell-quote macro values
+
+#quote_command_macros=0
+
+
+
 # Normally worker count is dynamically allocated based on 1.5 * number of cpu's
 # with a minimum of 4 workers.  This value will override the defaults
 

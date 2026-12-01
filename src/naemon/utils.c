@@ -171,6 +171,7 @@ double high_host_flap_threshold = DEFAULT_HIGH_HOST_FLAP_THRESHOLD;
 char *use_timezone = NULL;
 
 int allow_empty_hostgroup_assignment = DEFAULT_ALLOW_EMPTY_HOSTGROUP_ASSIGNMENT;
+int quote_command_macros = DEFAULT_QUOTE_COMMAND_MACROS;
 int allow_circular_dependencies = DEFAULT_ALLOW_CIRCULAR_DEPENDENCIES;
 int host_down_disable_service_checks = DEFAULT_HOST_DOWN_DISABLE_SERVICE_CHECKS;
 int service_parents_disable_service_checks = DEFAULT_SERVICE_PARENTS_DISABLE_SERVICE_CHECKS;
@@ -1081,6 +1082,7 @@ int reset_variables(void)
 
 	use_regexp_matches = FALSE;
 	use_true_regexp_matching = FALSE;
+	quote_command_macros = DEFAULT_QUOTE_COMMAND_MACROS;
 
 	use_syslog = DEFAULT_USE_SYSLOG;
 	log_service_retries = DEFAULT_LOG_SERVICE_RETRIES;

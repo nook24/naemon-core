@@ -1114,6 +1114,8 @@ read_config_file(const char *main_config_file, nagios_macros *mac)
 				error = TRUE;
 				break;
 			}
+		} else if (!strcmp(variable, "quote_command_macros")) {
+			quote_command_macros = (atoi(value) > 0) ? TRUE : FALSE;
 		} else if (!strcmp(variable, "allow_circular_dependencies")) {
 			allow_circular_dependencies = atoi(value);
 		} else if (!strcmp(variable, "host_down_disable_service_checks")) {
@@ -1647,6 +1649,27 @@ int pre_flight_object_check(int *w, int *e)
 
 	if (verify_config)
 		printf("\tChecked %d contacts.\n", total_objects);
+
+	/*****************************************/
+	/* check commands using quoted macros... */
+	/*****************************************/
+	{
+		unsigned int i;
+		for (i = 0; i < num_objects.commands; i++) {
+			command *temp_command = command_ary[i];
+			char *quote_error = NULL;
+
+			if (temp_command == NULL)
+				continue;
+			if (!(command_macro_options(temp_command, 0) & SHELL_QUOTE_MACRO_CHARS))
+				continue;
+			if (validate_quoted_command_line(temp_command->command_line, &quote_error) != OK) {
+				nm_log(NSLOG_VERIFICATION_ERROR, "Error: Command '%s' uses quoted macros, but %s", temp_command->name, quote_error ? quote_error : "its command line is invalid");
+				nm_free(quote_error);
+				errors++;
+			}
+		}
+	}
 
 	/* help people use scripts to verify that objects are loaded */
 	if (verify_config) {

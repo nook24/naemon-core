@@ -182,7 +182,16 @@ int get_raw_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char
 
 		/* ADDED 01/29/04 EG */
 		/* process any macros we find in the argument */
-		process_macros_r(mac, temp_arg, &arg_buffer, macro_options);
+		/*
+		 * With SHELL_QUOTE_MACRO_CHARS arguments are values, not shell
+		 * code: macros inside them are expanded verbatim (no quoting, no
+		 * stripping of illegal chars), the whole $ARGn$ value is quoted
+		 * when it gets inserted into the command line.
+		 */
+		if (macro_options & SHELL_QUOTE_MACRO_CHARS)
+			process_macros_r(mac, temp_arg, &arg_buffer, macro_options & ~(SHELL_QUOTE_MACRO_CHARS | STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS));
+		else
+			process_macros_r(mac, temp_arg, &arg_buffer, macro_options);
 
 		mac->argv[x] = arg_buffer;
 	}
@@ -197,6 +206,13 @@ int get_raw_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char
 int process_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char **processed, int macro_options, int debug_type, const char *what)
 {
 	char *raw = NULL;
+
+	/*
+	 * shell-quote macro values if enabled for this command (quote_macros or
+	 * quote_command_macros). This is the single place where command lines
+	 * get the quoting option, so every caller (core and NEB modules) gets it.
+	 */
+	macro_options = command_macro_options(cmd_ptr, macro_options);
 
 	*processed = NULL;
 	get_raw_command_line_r(mac, cmd_ptr, cmd, &raw, macro_options);
@@ -2321,6 +2337,209 @@ static int grab_macro_value_r(nagios_macros *mac, char *macro_buffer, char **out
 }
 
 
+/******************************************************************/
+/********************* SHELL QUOTING FUNCTIONS ********************/
+/******************************************************************/
+
+/* quoting context of the (admin controlled) command line template */
+#define SHQ_UNQUOTED 0
+#define SHQ_SINGLE   1
+#define SHQ_DOUBLE   2
+#define SHQ_COMMENT  3 /* after an unquoted '#' at the start of a word */
+
+struct shq_tracker {
+	int ctx;          /* one of SHQ_* */
+	int escaped;      /* last char was a backslash escaping the next one */
+	int prev_dollar;  /* last char was an unescaped '$' outside single quotes */
+	int subst;        /* saw a command substitution or parameter expansion */
+	int word_start;   /* the next char starts a new word (relevant for '#') */
+};
+
+#define SHQ_TRACKER_INIT { .ctx = SHQ_UNQUOTED, .escaped = FALSE, .prev_dollar = FALSE, .subst = FALSE, .word_start = TRUE }
+
+/* feed template text (never macro values) into the quote tracker */
+static void shq_track(struct shq_tracker *t, const char *text, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len && text[i]; i++) {
+		char c = text[i];
+
+		if (t->escaped) {
+			t->escaped = FALSE;
+			t->prev_dollar = FALSE;
+			t->word_start = FALSE;
+			continue;
+		}
+
+		switch (t->ctx) {
+		case SHQ_COMMENT:
+			/* the shell ignores everything up to the end of the line */
+			break;
+		case SHQ_SINGLE:
+			if (c == '\'')
+				t->ctx = SHQ_UNQUOTED;
+			break;
+		case SHQ_DOUBLE:
+			if (c == '\\')
+				t->escaped = TRUE;
+			else if (c == '"')
+				t->ctx = SHQ_UNQUOTED;
+			else if (c == '`' || (t->prev_dollar && (c == '(' || c == '{')))
+				t->subst = TRUE;
+			break;
+		default:
+			if (c == '\\')
+				t->escaped = TRUE;
+			else if (c == '#' && t->word_start)
+				t->ctx = SHQ_COMMENT;
+			else if (c == '\'')
+				t->ctx = SHQ_SINGLE;
+			else if (c == '"')
+				t->ctx = SHQ_DOUBLE;
+			else if (c == '`' || (t->prev_dollar && (c == '(' || c == '{')))
+				t->subst = TRUE;
+			break;
+		}
+
+		t->prev_dollar = (c == '$' && (t->ctx == SHQ_UNQUOTED || t->ctx == SHQ_DOUBLE));
+		/* whitespace and operators end a word, so a following '#' starts a comment */
+		t->word_start = (t->ctx == SHQ_UNQUOTED && strchr(" \t;&|()<>", c) != NULL);
+	}
+}
+
+/*
+ * Quotes a macro value for the given template context, so that the
+ * shell (and any command line splitter) sees exactly the value as data.
+ * Control characters are always removed, as they could break line based
+ * job protocols (e.g. mod_gearman) or the command line itself.
+ *
+ * Single quotes and backslashes are never placed inside single quotes,
+ * but in a short double-quoted segment instead (' -> '"'"', \ -> '"\\"').
+ * This is understood identically by POSIX sh, runcmd_cmd2strv() and
+ * non-POSIX splitters like shelltoken (mod-gearman-worker-go), which
+ * treat a backslash inside single quotes as an escape character.
+ */
+static char *shell_quote_macro(const char *value, int ctx)
+{
+	const char *p;
+	char *ret, *out;
+
+	if (value == NULL)
+		value = "";
+
+	/* worst case: every char becomes '"\\"' (6 bytes) plus quotes and nul */
+	ret = out = nm_malloc(strlen(value) * 6 + 3);
+
+	if (ctx == SHQ_UNQUOTED)
+		*out++ = '\'';
+
+	for (p = value; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+
+		if (c < 0x20 || c == 0x7f)
+			continue;
+
+		if (ctx == SHQ_DOUBLE) {
+			if (c == '\\' || c == '"' || c == '$' || c == '`')
+				*out++ = '\\';
+			*out++ = c;
+		} else if (c == '\'') {
+			memcpy(out, "'\"'\"'", 5);
+			out += 5;
+		} else if (c == '\\') {
+			memcpy(out, "'\"\\\\\"'", 6);
+			out += 6;
+		} else {
+			*out++ = c;
+		}
+	}
+
+	if (ctx == SHQ_UNQUOTED)
+		*out++ = '\'';
+	*out = '\0';
+
+	return ret;
+}
+
+int command_macro_options(const command *cmd, int base_options)
+{
+	int quote = quote_command_macros;
+
+	if (cmd != NULL && cmd->quote_macros >= 0)
+		quote = cmd->quote_macros;
+
+	if (quote)
+		return base_options | SHELL_QUOTE_MACRO_CHARS;
+	return base_options & ~SHELL_QUOTE_MACRO_CHARS;
+}
+
+int validate_quoted_command_line(const char *command_line, char **error)
+{
+	struct shq_tracker t = SHQ_TRACKER_INIT;
+	const char *p = command_line, *start, *end;
+
+	if (error)
+		*error = NULL;
+	if (command_line == NULL)
+		return OK;
+
+	/* split the same way process_macros_r() does */
+	while (*p) {
+		if ((start = strchr(p, '$')) == NULL) {
+			shq_track(&t, p, strlen(p));
+			break;
+		}
+		shq_track(&t, p, start - p);
+
+		if ((end = strchr(start + 1, '$')) == NULL) {
+			/* unterminated macro, emitted verbatim */
+			shq_track(&t, start, strlen(start));
+			break;
+		}
+
+		if (end == start + 1) {
+			/* escaped $$ */
+			shq_track(&t, "$", 1);
+		} else {
+			const char *c;
+			int literal = FALSE;
+
+			/* such names can never resolve and are emitted verbatim */
+			for (c = start + 1; c < end; c++) {
+				if (*c == '\'' || *c == '"' || *c == '\\' || *c == '`') {
+					literal = TRUE;
+					break;
+				}
+			}
+
+			if (literal) {
+				shq_track(&t, start, end - start + 1);
+			} else {
+				if (t.subst) {
+					if (error)
+						nm_asprintf(error, "macro '%.*s' is used inside or after a command substitution or parameter expansion (`...`, $(...), ${...}), which is not supported with quote_macros", (int)(end - start + 1), start);
+					return ERROR;
+				}
+				t.escaped = FALSE;
+				t.prev_dollar = FALSE;
+				t.word_start = FALSE;
+			}
+		}
+		p = end + 1;
+	}
+
+	/* a comment runs until the end of the line, so it is always terminated */
+	if (t.ctx == SHQ_SINGLE || t.ctx == SHQ_DOUBLE) {
+		if (error)
+			nm_asprintf(error, "command line has unbalanced %s quotes", t.ctx == SHQ_SINGLE ? "single" : "double");
+		return ERROR;
+	}
+
+	return OK;
+}
+
+
 /*
  * replace macros in notification commands with their values,
  * the thread-safe version
@@ -2337,6 +2556,8 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 	int result = OK;
 	int free_macro = FALSE;
 	int macro_options = 0;
+	int shell_quote = (options & SHELL_QUOTE_MACRO_CHARS) ? TRUE : FALSE;
+	struct shq_tracker shq = SHQ_TRACKER_INIT;
 
 	if (output_buffer == NULL || input_buffer == NULL)
 		return ERROR;
@@ -2371,6 +2592,7 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 			/* add the plain text to the end of the already processed buffer */
 			*output_buffer = nm_realloc(*output_buffer, strlen(*output_buffer) + strlen(temp_buffer) + 1);
 			strcat(*output_buffer, temp_buffer);
+			shq_track(&shq, temp_buffer, strlen(temp_buffer));
 
 			log_debug_info(DEBUGL_MACROS, 2, "  Not currently in macro.  Running output (%lu): '%s'\n", (unsigned long)strlen(*output_buffer), *output_buffer);
 			in_macro = TRUE;
@@ -2382,6 +2604,7 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 			log_debug_info(DEBUGL_MACROS, 2, "  Escaped $.  Running output (%lu): '%s'\n", (unsigned long)strlen(*output_buffer), *output_buffer);
 			*output_buffer = nm_realloc(*output_buffer, strlen(*output_buffer) + 2);
 			strcat(*output_buffer, "$");
+			shq_track(&shq, "$", 1);
 			in_macro = FALSE;
 			continue;
 		}
@@ -2405,18 +2628,69 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 			*output_buffer = nm_realloc(*output_buffer, strlen(*output_buffer) + strlen(temp_buffer) + 3);
 			strcat(*output_buffer, "$");
 			strcat(*output_buffer, temp_buffer);
+			shq_track(&shq, "$", 1);
+			shq_track(&shq, temp_buffer, strlen(temp_buffer));
 
 			/* if we still do not reach the end of string */
-			if (buf_ptr)
+			if (buf_ptr) {
 				strcat(*output_buffer, "$");
+				shq_track(&shq, "$", 1);
+			}
 
 			in_macro = FALSE;
 			continue;
 		}
 
+		/* insert shell-quoted macro (every macro value, including $USERn$, is data) */
+		if (shell_quote) {
+			char *quoted_macro = NULL;
+			size_t out_len = strlen(*output_buffer);
+
+			/*
+			 * illegal_macro_output_chars are deliberately NOT stripped here:
+			 * the quoted value cannot change the shell syntax anyway, so
+			 * passwords, aliases or plugin output arrive unmodified.
+			 * shell_quote_macro() still removes control characters.
+			 */
+
+			/*
+			 * A template backslash directly in front of the macro would
+			 * escape the first character of the quoted value, drop it.
+			 */
+			if (shq.escaped && out_len > 0 && (*output_buffer)[out_len - 1] == '\\')
+				(*output_buffer)[--out_len] = '\0';
+
+			/*
+			 * A literal template '$' (written as $$) directly in front of
+			 * the macro would form an expansion together with the value,
+			 * e.g. "$" + "(id)" -> "$(id)" or bash's $'...'. Escape it.
+			 */
+			if (shq.prev_dollar && shq.ctx != SHQ_SINGLE && out_len > 0 && (*output_buffer)[out_len - 1] == '$') {
+				*output_buffer = nm_realloc(*output_buffer, out_len + 2);
+				(*output_buffer)[out_len - 1] = '\\';
+				(*output_buffer)[out_len] = '$';
+				(*output_buffer)[++out_len] = '\0';
+			}
+			shq.escaped = FALSE;
+			shq.prev_dollar = FALSE;
+			shq.word_start = FALSE;
+
+			/* inside a comment the value is ignored by the shell, quote it like an unquoted one */
+			quoted_macro = shell_quote_macro(selected_macro, shq.ctx == SHQ_COMMENT ? SHQ_UNQUOTED : shq.ctx);
+			*output_buffer = nm_realloc(*output_buffer, out_len + strlen(quoted_macro) + 1);
+			strcat(*output_buffer, quoted_macro);
+			nm_free(quoted_macro);
+
+			if (free_macro == TRUE)
+				nm_free(selected_macro);
+
+			log_debug_info(DEBUGL_MACROS, 2, "  Shell-quoted macro.  Running output (%lu): '%s'\n", (unsigned long)strlen(*output_buffer), *output_buffer);
+		}
+
 		/* insert macro */
-		if (selected_macro != NULL) {
+		else if (selected_macro != NULL) {
 			size_t offset = strlen(*output_buffer);
+
 			log_debug_info(DEBUGL_MACROS, 2, "  Processed '%s', Free: %d,  Cleaning options: %d\n", temp_buffer, free_macro, options);
 
 			/* URL encode the macro if requested - this allocates new memory */

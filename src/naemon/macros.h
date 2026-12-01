@@ -218,6 +218,12 @@ typedef struct nagios_macros nagios_macros;
  * with old modules. */
 #define ESCAPE_MACRO_CHARS              2
 #define URL_ENCODE_MACRO_CHARS		4
+/*
+ * Shell-quote every inserted macro value (including $USERn$) according to
+ * the quoting context of the surrounding command line template, so that
+ * macro values can never alter the shell syntax of the command.
+ */
+#define SHELL_QUOTE_MACRO_CHARS         8
 
 
 /****************** MACRO FUNCTIONS ******************/
@@ -238,6 +244,20 @@ int process_macros_r(nagios_macros *mac, char *, char **, int);
 /* given a raw command line, determine the actual command to run */
 int get_raw_command_line_r(nagios_macros *mac, command *, char *, char **, int);
 int process_command_line_r(nagios_macros *mac, command *, char *, char **, int, int, const char *);
+
+/*
+ * Returns base_options, plus SHELL_QUOTE_MACRO_CHARS if macro values
+ * must be shell-quoted when expanding the given command (either via the
+ * command's quote_macros attribute or the global quote_command_macros).
+ */
+int command_macro_options(const command *cmd, int base_options);
+
+/*
+ * Checks if a command line template can safely be used with
+ * SHELL_QUOTE_MACRO_CHARS. Returns OK or ERROR, in which case *error
+ * is set to a newly allocated error description.
+ */
+int validate_quoted_command_line(const char *command_line, char **error);
 
 /*
  * These functions updates *mac with the values from
