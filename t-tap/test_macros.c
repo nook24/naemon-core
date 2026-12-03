@@ -451,6 +451,30 @@ static void test_shell_quoting(nagios_macros *mac)
 	ok(command_macro_options(&cmd, STRIP_ILLEGAL_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS) == STRIP_ILLEGAL_MACRO_CHARS, "quote_macros 0 overrides global default");
 	quote_command_macros = FALSE;
 
+	/* process_command_line_r() applies the quoting of the command by itself */
+	{
+		char *processed = NULL;
+		cmd.command_line = "printf '[%s]' $ARG1$";
+
+		cmd.quote_macros = 1;
+		ok(process_command_line_r(mac, &cmd, "cmd!a; b", &processed, STRIP_ILLEGAL_MACRO_CHARS, 0, "test") == OK && !strcmp(processed, "printf '[%s]' 'a; b'"), "process_command_line_r quotes with quote_macros 1: %s", processed);
+		nm_free(processed);
+
+		cmd.quote_macros = 0;
+		ok(process_command_line_r(mac, &cmd, "cmd!a; b", &processed, STRIP_ILLEGAL_MACRO_CHARS, 0, "test") == OK && !strcmp(processed, "printf '[%s]' a; b"), "process_command_line_r does not quote with quote_macros 0: %s", processed);
+		nm_free(processed);
+
+		cmd.quote_macros = -1;
+		quote_command_macros = TRUE;
+		ok(process_command_line_r(mac, &cmd, "cmd!a; b", &processed, STRIP_ILLEGAL_MACRO_CHARS, 0, "test") == OK && !strcmp(processed, "printf '[%s]' 'a; b'"), "process_command_line_r follows the global default: %s", processed);
+		nm_free(processed);
+		quote_command_macros = FALSE;
+
+		cmd.quote_macros = 1;
+		cmd.command_line = "printf '[%s]' $ARG1$";
+		clear_argv_macros_r(mac);
+	}
+
 	/* validation of command line templates */
 	ok(validate_quoted_command_line("$USER1$/check_ping -H $HOSTADDRESS$ -w '$ARG1$' -c \"$ARG2$\"", &error) == OK, "valid template");
 	ok(validate_quoted_command_line("/usr/bin/printf \"%b\" \"Host: $HOSTNAME$\\n\" | /usr/bin/mail -s \"$HOSTNAME$\" $CONTACTEMAIL$", &error) == OK, "notification template with pipe is valid");
