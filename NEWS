@@ -12,7 +12,9 @@ Features:
   $HOSTADDRESS$, custom variables or $ARGn$ can no longer inject shell code.
   This includes $USERn$ macros, each $ARGn$ or $USERn$ becomes exactly one argument
   and quoted values are not filtered by illegal_macro_output_chars. 'naemon -v'
-  reports command lines which can not be quoted safely.
+  reports command lines which can not be quoted safely (including bash's $'...'
+  and $[...]) and warns about macros in bash arithmetic contexts ([[ ]], (( )),
+  let, declare, typeset).
 
 Bugfixes:
 * External commands now strip illegal macro output characters when setting
