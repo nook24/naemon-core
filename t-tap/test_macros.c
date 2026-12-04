@@ -351,10 +351,17 @@ static void test_shell_quoting(nagios_macros *mac)
 	mac->argv[0] = "a'b\\c";
 	RUN_MACRO_TEST("cmd $ARG1$", "cmd 'a'\"'\"'b'\"\\\\\"'c'", SHELL_QUOTE_MACRO_CHARS);
 	RUN_MACRO_TEST("cmd '$ARG1$'", "cmd 'a'\"'\"'b'\"\\\\\"'c'", SHELL_QUOTE_MACRO_CHARS);
-	RUN_MACRO_TEST("cmd \"$ARG1$\"", "cmd \"a'b\\\\c\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd \"$ARG1$\"", "cmd \"\"'a'\"'\"'b'\"\\\\\"'c'\"\"", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = "$x`y\"";
-	RUN_MACRO_TEST("cmd \"$ARG1$\"", "cmd \"\\$x\\`y\"'\"'\"\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd \"$ARG1$\"", "cmd \"\"'$x`y\"'\"\"", SHELL_QUOTE_MACRO_CHARS);
+	/*
+	 * no backslash escapes inside double quotes: with bash in a GBK/Big5/
+	 * Shift-JIS locale 0x81 plus an escaping backslash form one character
+	 */
+	mac->argv[0] = "\x81$(id)";
+	RUN_MACRO_TEST("cmd \"Host: $ARG1$ down\"", "cmd \"Host: \"'\x81$(id)'\" down\"", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = "";
+	RUN_MACRO_TEST("cmd \"x$ARG1$y\"", "cmd \"xy\"", SHELL_QUOTE_MACRO_CHARS);
 	RUN_MACRO_TEST("cmd $ARG1$", "cmd ''", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = NULL;
 	RUN_MACRO_TEST("cmd $ARG1$ x", "cmd '' x", SHELL_QUOTE_MACRO_CHARS);
@@ -365,7 +372,7 @@ static void test_shell_quoting(nagios_macros *mac)
 	RUN_MACRO_TEST("cmd x\\$ARG1$", "cmd x'a;b'", SHELL_QUOTE_MACRO_CHARS);
 	/* a template $ directly in front of the value must not start an expansion */
 	mac->argv[0] = "(id)";
-	RUN_MACRO_TEST("cmd \"$$$ARG1$\"", "cmd \"\\$(id)\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd \"$$$ARG1$\"", "cmd \"\\$\"'(id)'\"\"", SHELL_QUOTE_MACRO_CHARS);
 	RUN_MACRO_TEST("cmd $$$ARG1$", "cmd \\$'(id)'", SHELL_QUOTE_MACRO_CHARS);
 	RUN_MACRO_TEST("cmd '$$$ARG1$'", "cmd '$(id)'", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = NULL;
@@ -417,7 +424,7 @@ static void test_shell_quoting(nagios_macros *mac)
 	/* passwords with special chars arrive unmodified */
 	macro_user[2] = "p'a$s&w\"d";
 	RUN_MACRO_TEST("cmd -p $USER3$", "cmd -p 'p'\"'\"'a$s&w\"d'", SHELL_QUOTE_MACRO_CHARS);
-	RUN_MACRO_TEST("cmd -p \"$USER3$\"", "cmd -p \"p'a\\$s&w\"'\"'\"d\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd -p \"$USER3$\"", "cmd -p \"\"'p'\"'\"'a$s&w\"d'\"\"", SHELL_QUOTE_MACRO_CHARS);
 	/* a value containing quotes does not change the template context */
 	macro_user[1] = "'";
 	mac->argv[0] = "a b";
@@ -458,7 +465,7 @@ static void test_shell_quoting(nagios_macros *mac)
 	 */
 	RUN_MACRO_TEST("cmd $HOSTOUTPUT$", "cmd name%", STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS);
 	RUN_MACRO_TEST("cmd $HOSTOUTPUT$", "cmd 'name'\"'\"'&%'", STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS);
-	RUN_MACRO_TEST("cmd \"$HOSTOUTPUT$\"", "cmd \"name'&%\"", STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd \"$HOSTOUTPUT$\"", "cmd \"\"'name'\"'\"'&%'\"\"", STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS);
 	get_raw_command_line_r(mac, &cmd, "cmd!$HOSTOUTPUT$", &output, STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS | SHELL_QUOTE_MACRO_CHARS);
 	ok(mac->argv[0] && strcmp(mac->argv[0], "name'&%") == 0, "macro in ARG1 is not stripped in quoting mode: '%s'", mac->argv[0]);
 	nm_free(output);
@@ -584,6 +591,28 @@ static void test_bash_specifics(nagios_macros *mac)
 		"a[0][$ARG1$]=1",
 		/* also rejected inside double quotes: the word passed on may be a subscript */
 		"/bin/echo \"a[$ARG1$]\"",
+		"f() { local -i n=$ARG1$; }; f",
+		/*
+		 * Arithmetic contexts are rejected together with any macro, in any
+		 * order, as the value can reach them through a variable.
+		 */
+		"X=$ARG1$; [[ $$X -gt 1 ]]",
+		"X=\"$ARG1$\"; [[ $$X -eq 0 ]] && /bin/true",
+		"X=$ARG1$; (( X > 1 ))",
+		"X=$ARG1$; let y=X+1",
+		"X=$ARG1$; /bin/echo $$((X+1))",
+		"X=$ARG1$; /bin/echo \"$$((X+1))\"",
+		"X=$ARG1$; /bin/echo $$[X]",
+		"X=$ARG1$; /bin/echo $${Y:X:1}",
+		"X=$ARG1$; a[X]=1",
+		"X=$ARG1$; a[X]+=1",
+		"X=$ARG1$; f() { local -i n=X; }; f",
+		"a=([$ARG1$]=x)",
+		"X=$ARG1$; a=([X]=x)",
+		"X=$ARG1$; a+=([X]=x)",
+		/* lexical detection, also where bash would not evaluate it */
+		"/bin/echo $ARG1$ [[ x",
+		"/bin/echo a[0]=1 $ARG1$",
 	};
 	const char *clean[] = {
 		"[ $ARG1$ -eq 1 ]",
@@ -594,9 +623,8 @@ static void test_bash_specifics(nagios_macros *mac)
 		"/bin/echo my_let $ARG1$",
 		"/bin/echo ( ( $ARG1$ ) )",
 		"/bin/echo $ARG1$ # let $ARG2$",
-		"/bin/echo $ARG1$ [[ x",
-		/* the macro is outside the subscript */
-		"/bin/echo a[0]=1 $ARG1$",
+		"/bin/echo a[0] $ARG1$",
+		"/bin/echo $ARG1$ '[[ x'",
 	};
 	const char *values[] = {
 		"x; touch " INJECTION_MARKER,

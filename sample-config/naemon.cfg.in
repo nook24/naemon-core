@@ -1082,13 +1082,15 @@ allow_empty_hostgroup_assignment=2
 # 3) quoted values bypass illegal_macro_output_chars, so passwords arrive
 #    unmodified (control characters are still removed)
 # What it does not protect:
-# 1) values passed on to another shell ("sh -c", "eval", check_by_ssh -C)
+# 1) values passed on to another shell ("sh -c", "eval", "trap", check_by_ssh -C)
 # 2) command substitutions and expansions ($(...), ${...}, `...`, $[...]) can
 #    not be combined with macros, naemon -v rejects such command lines; bash's
 #    $'...' quoting does not work either
-# 3) bash arithmetic contexts ([[ ]], (( )), let, declare, typeset, array
-#    subscripts) evaluate values, naemon -v rejects macros used there
-# 4) a non-POSIX /bin/sh (csh, tcsh, fish) breaks the quoting
+# 3) bash arithmetic ([[ ]], (( )), let, declare, typeset, local, $((...)),
+#    ${...}, array subscripts) evaluates values, even via a variable, so
+#    naemon -v rejects command lines using it together with any macro
+# 4) macros used as a name: program, variable (test -v, read, printf -v), file
+# 5) a non-POSIX /bin/sh (csh, tcsh, fish) breaks the quoting
 # Default for all commands, can be overridden per command with "quote_macros".
 #  0 = insert macro values verbatim (default)
 #  1 = shell-quote macro values
