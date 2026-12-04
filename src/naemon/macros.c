@@ -2532,9 +2532,21 @@ static char *shell_quote_macro(const char *value, int ctx)
 			continue;
 
 		if (ctx == SHQ_DOUBLE) {
-			if (c == '\\' || c == '"' || c == '$' || c == '`')
+			if (c == '"') {
+				/*
+				 * runcmd_cmd2strv() treats \" inside "..." as a closing
+				 * quote (it does not check STATE_BSLASH), so splice the
+				 * quote in single quotes instead: close the double quote,
+				 * emit the quote in single quotes, reopen the double quote.
+				 */
+				memcpy(out, "\"'\"'\"", 5);
+				out += 5;
+			} else if (c == '\\' || c == '$' || c == '`') {
 				*out++ = '\\';
-			*out++ = c;
+				*out++ = c;
+			} else {
+				*out++ = c;
+			}
 		} else if (c == '\'') {
 			memcpy(out, "'\"'\"'", 5);
 			out += 5;

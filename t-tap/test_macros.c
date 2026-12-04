@@ -353,7 +353,7 @@ static void test_shell_quoting(nagios_macros *mac)
 	RUN_MACRO_TEST("cmd '$ARG1$'", "cmd 'a'\"'\"'b'\"\\\\\"'c'", SHELL_QUOTE_MACRO_CHARS);
 	RUN_MACRO_TEST("cmd \"$ARG1$\"", "cmd \"a'b\\\\c\"", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = "$x`y\"";
-	RUN_MACRO_TEST("cmd \"$ARG1$\"", "cmd \"\\$x\\`y\\\"\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd \"$ARG1$\"", "cmd \"\\$x\\`y\"'\"'\"\"", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = "";
 	RUN_MACRO_TEST("cmd $ARG1$", "cmd ''", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = NULL;
@@ -417,7 +417,7 @@ static void test_shell_quoting(nagios_macros *mac)
 	/* passwords with special chars arrive unmodified */
 	macro_user[2] = "p'a$s&w\"d";
 	RUN_MACRO_TEST("cmd -p $USER3$", "cmd -p 'p'\"'\"'a$s&w\"d'", SHELL_QUOTE_MACRO_CHARS);
-	RUN_MACRO_TEST("cmd -p \"$USER3$\"", "cmd -p \"p'a\\$s&w\\\"d\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("cmd -p \"$USER3$\"", "cmd -p \"p'a\\$s&w\"'\"'\"d\"", SHELL_QUOTE_MACRO_CHARS);
 	/* a value containing quotes does not change the template context */
 	macro_user[1] = "'";
 	mac->argv[0] = "a b";
