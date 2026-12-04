@@ -1086,8 +1086,8 @@ allow_empty_hostgroup_assignment=2
 # 2) command substitutions and expansions ($(...), ${...}, `...`, $[...]) can
 #    not be combined with macros, naemon -v rejects such command lines; bash's
 #    $'...' quoting does not work either
-# 3) bash arithmetic contexts ([[ ]], (( )), let, declare, typeset) evaluate
-#    values, naemon -v warns about macros used there
+# 3) bash arithmetic contexts ([[ ]], (( )), let, declare, typeset, array
+#    subscripts) evaluate values, naemon -v rejects macros used there
 # 4) a non-POSIX /bin/sh (csh, tcsh, fish) breaks the quoting
 # Default for all commands, can be overridden per command with "quote_macros".
 #  0 = insert macro values verbatim (default)

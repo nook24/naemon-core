@@ -2357,9 +2357,11 @@ struct shq_tracker {
 	int subst;        /* saw a command substitution, parameter expansion or $'...' / $[...] */
 	int word_start;   /* the next char starts a new word (relevant for '#') */
 	int prev_paren;   /* last char was an unquoted '(' (not part of "$(") */
+	int subscript;    /* depth of a '[' ... ']' attached to a word (array subscript) */
+	char prev;        /* previous template character, to spot '[' after a word */
 	/*
 	 * plain unquoted word currently read, used to detect bash arithmetic
-	 * contexts ([[ ]], (( )), let, declare, typeset) for a config warning
+	 * contexts ([[ ]], (( )), let, declare, typeset) for a config error
 	 */
 	char word[SHQ_WORD_MAX + 1];
 	size_t word_len;
@@ -2367,13 +2369,13 @@ struct shq_tracker {
 	const char *arith;  /* name of the arithmetic context seen, or NULL */
 };
 
-#define SHQ_TRACKER_INIT { .ctx = SHQ_UNQUOTED, .escaped = FALSE, .prev_dollar = FALSE, .subst = FALSE, .word_start = TRUE, .prev_paren = FALSE, .word = "", .word_len = 0, .in_word = FALSE, .arith = NULL }
+#define SHQ_TRACKER_INIT { .ctx = SHQ_UNQUOTED, .escaped = FALSE, .prev_dollar = FALSE, .subst = FALSE, .word_start = TRUE, .prev_paren = FALSE, .subscript = 0, .prev = '\0', .word = "", .word_len = 0, .in_word = FALSE, .arith = NULL }
 
 /*
  * Bash (which is /bin/sh on many distributions) evaluates the operands of
  * these keywords/builtins arithmetically. Arithmetic evaluation expands
  * array subscripts, so a correctly quoted value like 'a[$(cmd)]' still
- * runs cmd. Quoting can not prevent that, so naemon -v warns about it.
+ * runs cmd. Quoting can not prevent that, so such templates are rejected.
  */
 static const char *shq_arith_word(const char *word)
 {
@@ -2416,6 +2418,7 @@ static void shq_track(struct shq_tracker *t, const char *text, size_t len)
 			t->prev_paren = FALSE;
 			t->word_start = FALSE;
 			t->in_word = FALSE;
+			t->prev = '\0';
 			continue;
 		}
 
@@ -2481,6 +2484,18 @@ static void shq_track(struct shq_tracker *t, const char *text, size_t len)
 			break;
 		}
 
+		/*
+		 * A '[' directly after a word character opens an array subscript,
+		 * which bash evaluates arithmetically (arr[$i], unset 'a[$i]').
+		 * A '[' at the start of a word is the test builtin, which only
+		 * converts its operands to integers and does not evaluate them.
+		 */
+		if (c == '[' && (isalnum((unsigned char)t->prev) || t->prev == '_' || t->prev == ']'))
+			t->subscript++;
+		else if (c == ']' && t->subscript > 0)
+			t->subscript--;
+		t->prev = c;
+
 		t->prev_paren = (c == '(' && t->ctx == SHQ_UNQUOTED && !t->prev_dollar);
 		t->prev_dollar = (c == '$' && (t->ctx == SHQ_UNQUOTED || t->ctx == SHQ_DOUBLE));
 		/* whitespace and operators end a word, so a following '#' starts a comment */
@@ -2497,6 +2512,7 @@ static void shq_value_inserted(struct shq_tracker *t)
 	t->word_start = FALSE;
 	t->in_word = FALSE;
 	t->word_len = 0;
+	t->prev = '\0';
 }
 
 /*
@@ -2577,15 +2593,13 @@ int command_macro_options(const command *cmd, int base_options)
 	return base_options & ~SHELL_QUOTE_MACRO_CHARS;
 }
 
-int validate_quoted_command_line(const char *command_line, char **error, char **warning)
+int validate_quoted_command_line(const char *command_line, char **error)
 {
 	struct shq_tracker t = SHQ_TRACKER_INIT;
 	const char *p = command_line, *start, *end;
 
 	if (error)
 		*error = NULL;
-	if (warning)
-		*warning = NULL;
 	if (command_line == NULL)
 		return OK;
 
@@ -2637,12 +2651,18 @@ int validate_quoted_command_line(const char *command_line, char **error, char **
 				if (t.subst) {
 					if (error)
 						nm_asprintf(error, "macro '%.*s' is used inside or after a command substitution, parameter expansion or bash specific quoting/arithmetic (`...`, $(...), ${...}, $'...', $[...]), which is not supported with quote_macros, move this logic into a script or set quote_macros 0", (int)(end - start + 1), start);
-					if (warning)
-						nm_free(*warning);
 					return ERROR;
 				}
-				if (t.arith && t.ctx != SHQ_COMMENT && warning && *warning == NULL)
-					nm_asprintf(warning, "macro '%.*s' is used after '%s'. If /bin/sh is bash, it evaluates such values arithmetically, which runs commands from array subscripts like 'a[$(cmd)]' despite the quoting. Move this logic into a script", (int)(end - start + 1), start, t.arith);
+				if (t.arith && t.ctx != SHQ_COMMENT) {
+					if (error)
+						nm_asprintf(error, "macro '%.*s' is used after '%s'. If /bin/sh is bash, it evaluates such values arithmetically, which runs commands from array subscripts like 'a[$(cmd)]' despite the quoting, move this logic into a script or set quote_macros 0", (int)(end - start + 1), start, t.arith);
+					return ERROR;
+				}
+				if (t.subscript && t.ctx != SHQ_COMMENT) {
+					if (error)
+						nm_asprintf(error, "macro '%.*s' is used inside an array subscript. If /bin/sh is bash, it evaluates the subscript arithmetically, which runs commands like 'a[$(cmd)]' despite the quoting, move this logic into a script or set quote_macros 0", (int)(end - start + 1), start);
+					return ERROR;
+				}
 				shq_value_inserted(&t);
 			}
 		}
@@ -2653,8 +2673,6 @@ int validate_quoted_command_line(const char *command_line, char **error, char **
 	if (t.ctx == SHQ_SINGLE || t.ctx == SHQ_DOUBLE) {
 		if (error)
 			nm_asprintf(error, "command line has unbalanced %s quotes", t.ctx == SHQ_SINGLE ? "single" : "double");
-		if (warning)
-			nm_free(*warning);
 		return ERROR;
 	}
 
@@ -2795,13 +2813,15 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 			}
 			shq_value_inserted(&shq);
 
-			if (shq.subst && shq.ctx != SHQ_COMMENT) {
+			if ((shq.subst || shq.arith || shq.subscript) && shq.ctx != SHQ_COMMENT) {
 				/*
 				 * Defense in depth: validate_quoted_command_line() rejects such
 				 * command lines at config load. Inside a command substitution
-				 * the value would be parsed by a second shell, so never insert it.
+				 * the value would be parsed by a second shell, and bash
+				 * evaluates arithmetic contexts (including array subscripts)
+				 * again, so never insert it.
 				 */
-				nm_log(NSLOG_RUNTIME_WARNING, "Warning: Macro '$%s$' is used inside or after a command substitution, parameter expansion or bash specific quoting/arithmetic, its value was not inserted into the quoted command line\n", temp_buffer);
+				nm_log(NSLOG_RUNTIME_WARNING, "Warning: Macro '$%s$' is used inside or after a command substitution, parameter expansion, bash specific quoting or arithmetic context, its value was not inserted into the quoted command line\n", temp_buffer);
 				quoted_macro = shell_quote_macro(NULL, shq.ctx);
 			} else {
 				/* inside a comment the value is ignored by the shell, quote it like an unquoted one */

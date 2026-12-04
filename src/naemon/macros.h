@@ -256,11 +256,8 @@ int command_macro_options(const command *cmd, int base_options);
  * Checks if a command line template can safely be used with
  * SHELL_QUOTE_MACRO_CHARS. Returns OK or ERROR, in which case *error
  * is set to a newly allocated error description.
- * If warning is not NULL and the template is valid but uses a macro in a
- * context quoting can not fully protect (bash arithmetic), *warning is set
- * to a newly allocated description, otherwise to NULL.
  */
-int validate_quoted_command_line(const char *command_line, char **error, char **warning);
+int validate_quoted_command_line(const char *command_line, char **error);
 
 /*
  * These functions updates *mac with the values from

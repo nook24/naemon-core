@@ -503,58 +503,59 @@ static void test_shell_quoting(nagios_macros *mac)
 	}
 
 	/* validation of command line templates */
-	ok(validate_quoted_command_line("$USER1$/check_ping -H $HOSTADDRESS$ -w '$ARG1$' -c \"$ARG2$\"", &error, NULL) == OK, "valid template");
-	ok(validate_quoted_command_line("/usr/bin/printf \"%b\" \"Host: $HOSTNAME$\\n\" | /usr/bin/mail -s \"$HOSTNAME$\" $CONTACTEMAIL$", &error, NULL) == OK, "notification template with pipe is valid");
-	ok(validate_quoted_command_line("echo $$HOME '$$(x)' $ARG1$", &error, NULL) == OK, "escaped dollars and quoted substitutions are fine");
-	ok(validate_quoted_command_line("echo '$ARG1$", &error, NULL) == ERROR && error != NULL, "unbalanced single quotes: %s", error);
+	ok(validate_quoted_command_line("$USER1$/check_ping -H $HOSTADDRESS$ -w '$ARG1$' -c \"$ARG2$\"", &error) == OK, "valid template");
+	ok(validate_quoted_command_line("/usr/bin/printf \"%b\" \"Host: $HOSTNAME$\\n\" | /usr/bin/mail -s \"$HOSTNAME$\" $CONTACTEMAIL$", &error) == OK, "notification template with pipe is valid");
+	ok(validate_quoted_command_line("echo $$HOME '$$(x)' $ARG1$", &error) == OK, "escaped dollars and quoted substitutions are fine");
+	ok(validate_quoted_command_line("echo '$ARG1$", &error) == ERROR && error != NULL, "unbalanced single quotes: %s", error);
 	nm_free(error);
 	/* '\'' alone is no valid shell code: the backslash is literal inside single quotes */
-	ok(validate_quoted_command_line("echo '\\''", &error, NULL) == ERROR && error != NULL, "echo '\\'' is unbalanced: %s", error);
+	ok(validate_quoted_command_line("echo '\\''", &error) == ERROR && error != NULL, "echo '\\'' is unbalanced: %s", error);
 	nm_free(error);
-	ok(validate_quoted_command_line("echo 'it'\\''s $ARG1$'", &error, NULL) == OK, "'\\'' idiom inside a single quoted string is valid");
+	ok(validate_quoted_command_line("echo 'it'\\''s $ARG1$'", &error) == OK, "'\\'' idiom inside a single quoted string is valid");
 	/* '#' starts a comment only at the start of an unquoted word */
-	ok(validate_quoted_command_line("/bin/echo $HOSTADDRESS$ # it's a comment", &error, NULL) == OK, "quotes inside a comment are ignored");
-	ok(validate_quoted_command_line("/bin/echo $HOSTADDRESS$;# it's a comment", &error, NULL) == OK, "comment after ;");
-	ok(validate_quoted_command_line("/bin/echo a#'$ARG1$", &error, NULL) == ERROR, "# inside a word is no comment");
+	ok(validate_quoted_command_line("/bin/echo $HOSTADDRESS$ # it's a comment", &error) == OK, "quotes inside a comment are ignored");
+	ok(validate_quoted_command_line("/bin/echo $HOSTADDRESS$;# it's a comment", &error) == OK, "comment after ;");
+	ok(validate_quoted_command_line("/bin/echo a#'$ARG1$", &error) == ERROR, "# inside a word is no comment");
 	nm_free(error);
-	ok(validate_quoted_command_line("/bin/echo \\# it's $ARG1$", &error, NULL) == ERROR, "escaped # is no comment");
+	ok(validate_quoted_command_line("/bin/echo \\# it's $ARG1$", &error) == ERROR, "escaped # is no comment");
 	nm_free(error);
-	ok(validate_quoted_command_line("/bin/echo \"# it's $ARG1$\"", &error, NULL) == OK, "# inside double quotes is no comment");
+	ok(validate_quoted_command_line("/bin/echo \"# it's $ARG1$\"", &error) == OK, "# inside double quotes is no comment");
 	mac->argv[0] = "a b";
 	RUN_MACRO_TEST("cmd $ARG1$ # it's $ARG1$", "cmd 'a b' # it's 'a b'", SHELL_QUOTE_MACRO_CHARS);
 	RUN_MACRO_TEST("cmd a#'$ARG1$'", "cmd a#'a b'", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = NULL;
-	ok(validate_quoted_command_line("echo \"$ARG1$", &error, NULL) == ERROR && error != NULL, "unbalanced double quotes: %s", error);
+	ok(validate_quoted_command_line("echo \"$ARG1$", &error) == ERROR && error != NULL, "unbalanced double quotes: %s", error);
 	nm_free(error);
-	ok(validate_quoted_command_line("echo `echo $ARG1$`", &error, NULL) == ERROR && error != NULL, "macro in backticks: %s", error);
+	ok(validate_quoted_command_line("echo `echo $ARG1$`", &error) == ERROR && error != NULL, "macro in backticks: %s", error);
 	nm_free(error);
-	ok(validate_quoted_command_line("echo \"$$(echo $ARG1$)\"", &error, NULL) == ERROR && error != NULL, "macro in $(...): %s", error);
+	ok(validate_quoted_command_line("echo \"$$(echo $ARG1$)\"", &error) == ERROR && error != NULL, "macro in $(...): %s", error);
 	nm_free(error);
-	ok(validate_quoted_command_line("echo $${X:-$ARG1$}", &error, NULL) == ERROR && error != NULL, "macro in ${...}: %s", error);
+	ok(validate_quoted_command_line("echo $${X:-$ARG1$}", &error) == ERROR && error != NULL, "macro in ${...}: %s", error);
 	nm_free(error);
 	/* an unescaped $( ${ $(( swallows the following macro */
-	ok(validate_quoted_command_line("echo $(touch /tmp/x) $HOSTADDRESS$", &error, NULL) == ERROR && error != NULL, "unescaped $( swallows macro: %s", error);
+	ok(validate_quoted_command_line("echo $(touch /tmp/x) $HOSTADDRESS$", &error) == ERROR && error != NULL, "unescaped $( swallows macro: %s", error);
 	nm_free(error);
-	ok(validate_quoted_command_line("echo ${HOME} $ARG1$", &error, NULL) == ERROR && error != NULL, "unescaped ${ swallows macro: %s", error);
+	ok(validate_quoted_command_line("echo ${HOME} $ARG1$", &error) == ERROR && error != NULL, "unescaped ${ swallows macro: %s", error);
 	nm_free(error);
-	ok(validate_quoted_command_line("echo $((1+1)) $ARG1$", &error, NULL) == ERROR && error != NULL, "unescaped $(( swallows macro: %s", error);
+	ok(validate_quoted_command_line("echo $((1+1)) $ARG1$", &error) == ERROR && error != NULL, "unescaped $(( swallows macro: %s", error);
 	nm_free(error);
-	ok(validate_quoted_command_line("echo '$(x)' $ARG1$", &error, NULL) == ERROR && error != NULL, "unescaped $( inside single quotes swallows macro as well: %s", error);
+	ok(validate_quoted_command_line("echo '$(x)' $ARG1$", &error) == ERROR && error != NULL, "unescaped $( inside single quotes swallows macro as well: %s", error);
 	nm_free(error);
-	ok(validate_quoted_command_line("echo $(date)", &error, NULL) == OK, "unescaped $( without following macro is emitted verbatim");
-	ok(validate_quoted_command_line("echo $$(date) $$HOME", &error, NULL) == OK, "escaped $$( without macro is fine");
-	ok(validate_quoted_command_line("echo $ARG1$ # $(x) $ARG2$", &error, NULL) == OK, "$( inside a comment is ignored");
+	ok(validate_quoted_command_line("echo $(date)", &error) == OK, "unescaped $( without following macro is emitted verbatim");
+	ok(validate_quoted_command_line("echo $$(date) $$HOME", &error) == OK, "escaped $$( without macro is fine");
+	ok(validate_quoted_command_line("echo $ARG1$ # $(x) $ARG2$", &error) == OK, "$( inside a comment is ignored");
 }
 
 /*
  * bash specific syntax: $'...' (ANSI-C quoting) and $[...] (arithmetic) are
- * rejected, contexts in which bash evaluates values arithmetically are
- * reported as warning. With bash as /bin/sh they allowed command injection
- * through correctly quoted values.
+ * rejected, and so are contexts in which bash evaluates values
+ * arithmetically ([[ ]], (( )), let, declare, typeset and array
+ * subscripts). With bash as /bin/sh they allowed command injection through
+ * correctly quoted values.
  */
 static void test_bash_specifics(nagios_macros *mac)
 {
-	char *output = NULL, *error = NULL, *warning = NULL;
+	char *output = NULL, *error = NULL;
 	unsigned int i, j;
 	const char *rejected[] = {
 		/* bash reads $'\'' as a complete string, dash as $ + '\' + opening ' */
@@ -565,8 +566,7 @@ static void test_bash_specifics(nagios_macros *mac)
 		"/bin/echo \"$$[ $ARG1$ ]\"",
 		/* unescaped $[ swallows the following macro */
 		"/bin/echo $[ $ARG1$ ]",
-	};
-	const char *warned[] = {
+		/* bash evaluates these contexts arithmetically */
 		"[[ $ARG1$ -eq 1 ]]",
 		"[[ \"$ARG1$\" -eq 1 ]]",
 		"/bin/true && [[ $ARG1$ -eq 1 ]]",
@@ -576,6 +576,14 @@ static void test_bash_specifics(nagios_macros *mac)
 		"let x=$ARG1$",
 		"declare -i x=$ARG1$",
 		"typeset -i x=$ARG1$",
+		/* array subscripts are evaluated arithmetically as well */
+		"arr[$ARG1$]=1",
+		"/bin/true && arr[$ARG1$]=1",
+		"unset 'a[$ARG1$]'",
+		"/bin/true && unset 'a[$ARG1$]'",
+		"a[0][$ARG1$]=1",
+		/* also rejected inside double quotes: the word passed on may be a subscript */
+		"/bin/echo \"a[$ARG1$]\"",
 	};
 	const char *clean[] = {
 		"[ $ARG1$ -eq 1 ]",
@@ -587,6 +595,8 @@ static void test_bash_specifics(nagios_macros *mac)
 		"/bin/echo ( ( $ARG1$ ) )",
 		"/bin/echo $ARG1$ # let $ARG2$",
 		"/bin/echo $ARG1$ [[ x",
+		/* the macro is outside the subscript */
+		"/bin/echo a[0]=1 $ARG1$",
 	};
 	const char *values[] = {
 		"x; touch " INJECTION_MARKER,
@@ -595,24 +605,21 @@ static void test_bash_specifics(nagios_macros *mac)
 	};
 
 	for (i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
-		ok(validate_quoted_command_line(rejected[i], &error, &warning) == ERROR && error != NULL && warning == NULL, "bash specific syntax is rejected: %s: %s", rejected[i], error);
+		ok(validate_quoted_command_line(rejected[i], &error) == ERROR && error != NULL, "bash specific syntax is rejected: %s: %s", rejected[i], error);
 		nm_free(error);
 	}
-	for (i = 0; i < sizeof(warned) / sizeof(warned[0]); i++) {
-		ok(validate_quoted_command_line(warned[i], &error, &warning) == OK && error == NULL && warning != NULL, "bash arithmetic context is reported: %s: %s", warned[i], warning);
-		nm_free(warning);
-		/* a NULL warning pointer is allowed */
-		ok(validate_quoted_command_line(warned[i], &error, NULL) == OK, "valid without warning pointer: %s", warned[i]);
-	}
 	for (i = 0; i < sizeof(clean) / sizeof(clean[0]); i++) {
-		ok(validate_quoted_command_line(clean[i], &error, &warning) == OK && error == NULL && warning == NULL, "no error and no warning: %s (%s)", clean[i], warning ? warning : "");
-		nm_free(warning);
+		ok(validate_quoted_command_line(clean[i], &error) == OK && error == NULL, "no error: %s (%s)", clean[i], error ? error : "");
+		nm_free(error);
 	}
 
-	/* defense in depth: at runtime the value is not inserted after $'...' or $[ */
+	/* defense in depth: at runtime the value is not inserted after $'...', $[ or in arithmetic */
 	mac->argv[0] = "x; touch " INJECTION_MARKER;
 	RUN_MACRO_TEST("/bin/echo $$'\\'' $ARG1$ \\'", "/bin/echo $'\\''  \\'", SHELL_QUOTE_MACRO_CHARS);
 	RUN_MACRO_TEST("/bin/echo \"$$[ $ARG1$ ]\"", "/bin/echo \"$[  ]\"", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("(( $ARG1$ ))", "(( '' ))", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("let x=$ARG1$", "let x=''", SHELL_QUOTE_MACRO_CHARS);
+	RUN_MACRO_TEST("arr[$ARG1$]=1", "arr['']=1", SHELL_QUOTE_MACRO_CHARS);
 	/* inside double quotes $' is no ANSI-C quoting, the value is inserted */
 	RUN_MACRO_TEST("/bin/echo \"$$'x'\" $ARG1$", "/bin/echo \"$'x'\" 'x; touch " INJECTION_MARKER "'", SHELL_QUOTE_MACRO_CHARS);
 	mac->argv[0] = NULL;
