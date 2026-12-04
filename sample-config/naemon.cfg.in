@@ -952,6 +952,10 @@ illegal_object_name_chars=`~!$%^&*|'"<>?,()=
 # handlers, etc.  This DOES NOT affect macros used in service or
 # host check commands. Set an empty value to specify no additional
 # characters; ASCII control characters are always stripped.
+# Commands with quoted macros (see quote_command_macros and the command
+# attribute quote_macros) do NOT apply these characters: their macro values
+# are shell-quoted instead and arrive unmodified, only control characters
+# are removed. Scripts receiving such values must not rely on this filter.
 # The following macros are stripped of the characters you specify:
 #    $HOSTOUTPUT$
 #    $HOSTPERFDATA$
@@ -1061,6 +1065,37 @@ max_debug_file_size=1000000
 #      2     Ignore with a warning
 
 allow_empty_hostgroup_assignment=2
+
+
+
+# QUOTE COMMAND MACROS
+# Shell-quote every macro value inserted into a command line, according to the
+# position of the macro in the command_line template (unquoted, inside '...'
+# or inside "..."). A value can then no longer change the shell syntax of the
+# command, which prevents command injection through $HOSTADDRESS$, $HOSTNAME$,
+# $USERn$, $ARGn$ or custom variables.
+# Commands may need adjustment:
+# 1) each $ARGn$ becomes exactly one argument. If a single $ARGn$ carries
+#    several options ("-w 1 -c 2"), set "quote_macros 0" for that command
+# 2) $USERn$ values must not contain shell code or quoting of their own
+#    ($USER3$='secret' must become $USER3$=secret); $USER1$/check_ping works
+# 3) quoted values bypass illegal_macro_output_chars, so passwords arrive
+#    unmodified (control characters are still removed)
+# What it does not protect:
+# 1) values passed on to another shell ("sh -c", "eval", "trap", check_by_ssh -C)
+# 2) command substitutions and expansions ($(...), ${...}, `...`, $[...]) can
+#    not be combined with macros, naemon -v rejects such command lines; bash's
+#    $'...' quoting does not work either
+# 3) bash arithmetic ([[ ]], (( )), let, declare, typeset, local, $((...)),
+#    ${...}, array subscripts) evaluates values, even via a variable, so
+#    naemon -v rejects command lines using it together with any macro
+# 4) macros used as a name: program, variable (test -v, read, printf -v), file
+# 5) a non-POSIX /bin/sh (csh, tcsh, fish) breaks the quoting
+# Default for all commands, can be overridden per command with "quote_macros".
+#  0 = insert macro values verbatim (default)
+#  1 = shell-quote macro values
+
+#quote_command_macros=0
 
 
 

@@ -9,6 +9,7 @@
 #include "nm_alloc.h"
 #include "broker.h"
 #include <string.h>
+#include <ctype.h>
 #include <glib.h>
 
 static char *macro_x_names[MACRO_X_COUNT]; /* the macro names */
@@ -182,7 +183,16 @@ int get_raw_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char
 
 		/* ADDED 01/29/04 EG */
 		/* process any macros we find in the argument */
-		process_macros_r(mac, temp_arg, &arg_buffer, macro_options);
+		/*
+		 * With SHELL_QUOTE_MACRO_CHARS arguments are values, not shell
+		 * code: macros inside them are expanded verbatim (no quoting, no
+		 * stripping of illegal chars), the whole $ARGn$ value is quoted
+		 * when it gets inserted into the command line.
+		 */
+		if (macro_options & SHELL_QUOTE_MACRO_CHARS)
+			process_macros_r(mac, temp_arg, &arg_buffer, macro_options & ~(SHELL_QUOTE_MACRO_CHARS | STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS));
+		else
+			process_macros_r(mac, temp_arg, &arg_buffer, macro_options);
 
 		mac->argv[x] = arg_buffer;
 	}
@@ -197,6 +207,13 @@ int get_raw_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char
 int process_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char **processed, int macro_options, int debug_type, const char *what)
 {
 	char *raw = NULL;
+
+	/*
+	 * shell-quote macro values if enabled for this command (quote_macros or
+	 * quote_command_macros). This is the single place where command lines
+	 * get the quoting option, so every caller (core and NEB modules) gets it.
+	 */
+	macro_options = command_macro_options(cmd_ptr, macro_options);
 
 	*processed = NULL;
 	get_raw_command_line_r(mac, cmd_ptr, cmd, &raw, macro_options);
@@ -2321,6 +2338,438 @@ static int grab_macro_value_r(nagios_macros *mac, char *macro_buffer, char **out
 }
 
 
+/******************************************************************/
+/********************* SHELL QUOTING FUNCTIONS ********************/
+/******************************************************************/
+
+/* quoting context of the (admin controlled) command line template */
+#define SHQ_UNQUOTED 0
+#define SHQ_SINGLE   1
+#define SHQ_DOUBLE   2
+#define SHQ_COMMENT  3 /* after an unquoted '#' at the start of a word */
+
+#define SHQ_WORD_MAX 8
+
+struct shq_tracker {
+	int ctx;          /* one of SHQ_* */
+	int escaped;      /* last char was a backslash escaping the next one */
+	int prev_dollar;  /* last char was an unescaped '$' outside single quotes */
+	int subst;        /* saw a command substitution, parameter expansion or $'...' / $[...] */
+	int word_start;   /* the next char starts a new word (relevant for '#') */
+	int prev_paren;   /* last char was an unquoted '(' (not part of "$(") */
+	int subscript;    /* depth of a '[' ... ']' attached to a word (array subscript) */
+	int subscript_closed; /* an unquoted subscript just closed, a '=' makes it an array assignment */
+	int dollar_paren; /* last two chars were an unescaped "$(" outside single quotes */
+	char prev;        /* previous template character, to spot '[' after a word */
+	/*
+	 * plain unquoted word currently read, used to detect bash arithmetic
+	 * contexts ([[ ]], (( )), let, declare, typeset, local)
+	 */
+	char word[SHQ_WORD_MAX + 1];
+	size_t word_len;
+	int in_word;
+	/*
+	 * name of the first bash arithmetic context seen anywhere in the command
+	 * line, or NULL. Such command lines must not contain any macro, see
+	 * validate_quoted_command_line().
+	 */
+	const char *arith;
+};
+
+#define SHQ_TRACKER_INIT { .ctx = SHQ_UNQUOTED, .escaped = FALSE, .prev_dollar = FALSE, .subst = FALSE, .word_start = TRUE, .prev_paren = FALSE, .subscript = 0, .subscript_closed = FALSE, .dollar_paren = FALSE, .prev = '\0', .word = "", .word_len = 0, .in_word = FALSE, .arith = NULL }
+
+/*
+ * Bash (which is /bin/sh on many distributions) evaluates the operands of
+ * these keywords/builtins arithmetically. Arithmetic evaluation expands
+ * array subscripts, so a correctly quoted value like 'a[$(cmd)]' still
+ * runs cmd. Quoting can not prevent that, so such templates are rejected.
+ */
+static const char *shq_arith_word(const char *word)
+{
+	static const char *words[] = { "[[", "let", "declare", "typeset", "local", NULL };
+	int i;
+
+	for (i = 0; words[i]; i++) {
+		if (!strcmp(word, words[i]))
+			return words[i];
+	}
+	return NULL;
+}
+
+/* a plain unquoted word ended, check whether it starts an arithmetic context */
+static void shq_end_word(struct shq_tracker *t)
+{
+	if (t->in_word && t->word_len <= SHQ_WORD_MAX) {
+		const char *arith;
+
+		t->word[t->word_len] = '\0';
+		if ((arith = shq_arith_word(t->word)) != NULL && t->arith == NULL)
+			t->arith = arith;
+	}
+	t->in_word = FALSE;
+	t->word_len = 0;
+}
+
+/* feed template text (never macro values) into the quote tracker */
+static void shq_track(struct shq_tracker *t, const char *text, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len && text[i]; i++) {
+		char c = text[i];
+		int was_word_start = t->word_start;
+
+		if (t->escaped) {
+			t->escaped = FALSE;
+			t->prev_dollar = FALSE;
+			t->prev_paren = FALSE;
+			t->word_start = FALSE;
+			t->in_word = FALSE;
+			t->subscript_closed = FALSE;
+			t->dollar_paren = FALSE;
+			t->prev = '\0';
+			continue;
+		}
+
+		/* track plain unquoted words (letters and brackets only) */
+		if (t->ctx == SHQ_UNQUOTED) {
+			if (strchr(" \t;&|()<>", c) != NULL) {
+				shq_end_word(t);
+			} else if (was_word_start) {
+				t->in_word = TRUE;
+				t->word_len = 0;
+			}
+			if (t->in_word) {
+				if (isalpha((unsigned char)c) || c == '[') {
+					if (t->word_len < SHQ_WORD_MAX)
+						t->word[t->word_len] = c;
+					t->word_len++;
+				} else {
+					/* quotes, $, = etc. make it something else than a keyword */
+					t->in_word = FALSE;
+				}
+			}
+		}
+
+		switch (t->ctx) {
+		case SHQ_COMMENT:
+			/* the shell ignores everything up to the end of the line */
+			break;
+		case SHQ_SINGLE:
+			if (c == '\'')
+				t->ctx = SHQ_UNQUOTED;
+			break;
+		case SHQ_DOUBLE:
+			if (c == '\\')
+				t->escaped = TRUE;
+			else if (c == '"')
+				t->ctx = SHQ_UNQUOTED;
+			else if (c == '`' || (t->prev_dollar && (c == '(' || c == '{' || c == '[')))
+				t->subst = TRUE;
+			break;
+		default:
+			if (c == '\\')
+				t->escaped = TRUE;
+			else if (c == '#' && t->word_start)
+				t->ctx = SHQ_COMMENT;
+			else if (c == '\'') {
+				/*
+				 * bash ANSI-C quoting $'...' lets a backslash escape the
+				 * quote, POSIX sh (dash) reads it as '$' plus '...'. The
+				 * context after it differs between shells, so treat it
+				 * like a substitution: no macro may follow.
+				 */
+				if (t->prev_dollar)
+					t->subst = TRUE;
+				t->ctx = SHQ_SINGLE;
+			} else if (c == '"')
+				t->ctx = SHQ_DOUBLE;
+			else if (c == '`' || (t->prev_dollar && (c == '(' || c == '{' || c == '[')))
+				/* $[...] is bash's (deprecated) arithmetic expansion */
+				t->subst = TRUE;
+			else if (c == '(' && t->prev_paren && t->arith == NULL)
+				/* bash arithmetic command (( ... )) */
+				t->arith = "((";
+			break;
+		}
+
+		/*
+		 * bash evaluates $((...)), $[...] and the offsets/subscripts in
+		 * ${...} arithmetically, also inside double quotes.
+		 */
+		if (t->arith == NULL && (t->ctx == SHQ_UNQUOTED || t->ctx == SHQ_DOUBLE)) {
+			if (t->dollar_paren && c == '(')
+				t->arith = "$((";
+			else if (t->prev_dollar && c == '[')
+				t->arith = "$[";
+			else if (t->prev_dollar && c == '{')
+				t->arith = "${";
+			else if (t->ctx == SHQ_UNQUOTED && t->prev == '=' && c == '(')
+				/* compound array assignment, a=([X]=1) evaluates X */
+				t->arith = "=(";
+		}
+
+		/*
+		 * A '[' directly after a word character opens an array subscript,
+		 * which bash evaluates arithmetically (arr[$i], unset 'a[$i]').
+		 * A '[' at the start of a word is the test builtin, which only
+		 * converts its operands to integers and does not evaluate them.
+		 * An unquoted subscript followed by '=' or '+=' is an array
+		 * assignment (a[X]=1), whose subscript may reference a variable
+		 * holding a macro value.
+		 */
+		{
+			int was_closed = t->subscript_closed;
+
+			t->subscript_closed = FALSE;
+			if (c == '[' && (isalnum((unsigned char)t->prev) || t->prev == '_' || t->prev == ']')) {
+				t->subscript++;
+			} else if (c == ']' && t->subscript > 0) {
+				if (--t->subscript == 0 && t->ctx == SHQ_UNQUOTED)
+					t->subscript_closed = TRUE;
+			} else if (was_closed && c == '+') {
+				t->subscript_closed = TRUE;
+			} else if (was_closed && c == '=' && t->arith == NULL) {
+				t->arith = "a[...]=";
+			}
+		}
+		t->prev = c;
+
+		t->dollar_paren = (c == '(' && t->prev_dollar);
+		t->prev_paren = (c == '(' && t->ctx == SHQ_UNQUOTED && !t->prev_dollar);
+		t->prev_dollar = (c == '$' && (t->ctx == SHQ_UNQUOTED || t->ctx == SHQ_DOUBLE));
+		/* whitespace and operators end a word, so a following '#' starts a comment */
+		t->word_start = (t->ctx == SHQ_UNQUOTED && strchr(" \t;&|()<>", c) != NULL);
+	}
+}
+
+/* a (quoted) macro value was inserted at the current position */
+static void shq_value_inserted(struct shq_tracker *t)
+{
+	t->escaped = FALSE;
+	t->prev_dollar = FALSE;
+	t->prev_paren = FALSE;
+	t->word_start = FALSE;
+	t->in_word = FALSE;
+	t->word_len = 0;
+	t->subscript_closed = FALSE;
+	t->dollar_paren = FALSE;
+	t->prev = '\0';
+}
+
+/*
+ * Quotes a macro value for the given template context, so that the
+ * shell (and any command line splitter) sees exactly the value as data.
+ * Control characters are always removed, as they could break line based
+ * job protocols (e.g. mod_gearman) or the command line itself.
+ *
+ * Single quotes and backslashes are never placed inside single quotes,
+ * but in a short double-quoted segment instead (' -> '"'"', \ -> '"\\"').
+ * This is understood identically by POSIX sh, runcmd_cmd2strv() and
+ * non-POSIX splitters like shelltoken (mod-gearman-worker-go), which
+ * treat a backslash inside single quotes as an escape character.
+ *
+ * Inside double quotes the value is not backslash-escaped either: the
+ * double quote is closed, the value is inserted in single quotes and the
+ * double quote is reopened ("x$ARG1$y" -> "x"'value'"y"). With bash in a
+ * GBK, GB18030, Big5 or Shift-JIS locale a value byte like 0x81 followed by
+ * an escaping backslash (0x5c) forms one character, so the backslash would
+ * vanish and an escaped "\$(cmd)" would run cmd. Single quoted text has no
+ * escape characters, and a single quote (0x27) is never part of a
+ * multibyte character in these encodings.
+ */
+static char *shell_quote_macro(const char *value, int ctx)
+{
+	const char *p;
+	char *ret, *out;
+
+	if (value == NULL)
+		value = "";
+
+	/* worst case: every char becomes '"\\"' (6 bytes) plus "'...'" and nul */
+	ret = out = nm_malloc(strlen(value) * 6 + 5);
+
+	if (ctx == SHQ_DOUBLE) {
+		/* an empty value needs no splicing, "x$ARG1$y" -> "xy" */
+		for (p = value; *p; p++) {
+			if ((unsigned char)*p >= 0x20 && (unsigned char)*p != 0x7f)
+				break;
+		}
+		if (*p == '\0') {
+			*out = '\0';
+			return ret;
+		}
+		*out++ = '"';
+	}
+	if (ctx != SHQ_SINGLE)
+		*out++ = '\'';
+
+	for (p = value; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+
+		if (c < 0x20 || c == 0x7f)
+			continue;
+
+		if (c == '\'') {
+			memcpy(out, "'\"'\"'", 5);
+			out += 5;
+		} else if (c == '\\') {
+			memcpy(out, "'\"\\\\\"'", 6);
+			out += 6;
+		} else {
+			*out++ = c;
+		}
+	}
+
+	if (ctx != SHQ_SINGLE)
+		*out++ = '\'';
+	if (ctx == SHQ_DOUBLE)
+		*out++ = '"';
+	*out = '\0';
+
+	return ret;
+}
+
+int command_macro_options(const command *cmd, int base_options)
+{
+	int quote = quote_command_macros;
+
+	if (cmd != NULL && cmd->quote_macros >= 0)
+		quote = cmd->quote_macros;
+
+	if (quote)
+		return base_options | SHELL_QUOTE_MACRO_CHARS;
+	return base_options & ~SHELL_QUOTE_MACRO_CHARS;
+}
+
+/* set *error to the first problem found and remember that the scan failed */
+#define SHQ_SCAN_ERROR(...) \
+	do { \
+		if (error && *error == NULL) \
+			nm_asprintf(error, __VA_ARGS__); \
+		ret = ERROR; \
+	} while (0)
+
+/*
+ * Runs the quote tracker over a command line template, split the same way
+ * process_macros_r() does. The scan always runs to the end, so t->arith
+ * reflects the whole command line. Returns ERROR if a macro is used in a
+ * context quoting can not protect or the quotes are unbalanced, *error
+ * (if not NULL) describes the first problem. *has_macro is set if the
+ * template contains a macro outside of a comment.
+ */
+static int shq_scan_template(const char *command_line, struct shq_tracker *t, char **error, int *has_macro)
+{
+	const char *p = command_line, *start, *end;
+	int ret = OK;
+
+	*has_macro = FALSE;
+	while (*p) {
+		if ((start = strchr(p, '$')) == NULL) {
+			shq_track(t, p, strlen(p));
+			break;
+		}
+		shq_track(t, p, start - p);
+
+		if ((end = strchr(start + 1, '$')) == NULL) {
+			/* unterminated macro, emitted verbatim */
+			shq_track(t, start, strlen(start));
+			break;
+		}
+
+		if (end == start + 1) {
+			/* escaped $$ */
+			shq_track(t, "$", 1);
+		} else {
+			const char *c;
+			int literal = FALSE;
+
+			/*
+			 * A single '$' always starts a macro, so an unescaped $(, $((, ${
+			 * or $[ pairs with the '$' of the next macro and silently swallows it,
+			 * e.g. "$(cmd) $HOSTADDRESS$". Macro names never start with ( { or [.
+			 * Escaping it as $$( would not help: substitutions/expansions can not
+			 * be combined with macros in quoting mode (see t->subst below).
+			 */
+			if ((start[1] == '(' || start[1] == '{' || start[1] == '[') && t->ctx != SHQ_COMMENT) {
+				SHQ_SCAN_ERROR("it contains '$%c' which swallows the following macro ('%.*s'). Command substitutions and parameter expansions can not be combined with macros when quote_macros is enabled, move this logic into a script or set quote_macros 0", start[1], (int)(end - start + 1), start);
+				literal = TRUE;
+			}
+
+			/* such names can never resolve and are emitted verbatim */
+			for (c = start + 1; c < end && !literal; c++) {
+				if (*c == '\'' || *c == '"' || *c == '\\' || *c == '`')
+					literal = TRUE;
+			}
+
+			if (literal) {
+				shq_track(t, start, end - start + 1);
+			} else {
+				if (t->ctx != SHQ_COMMENT)
+					*has_macro = TRUE;
+				if (t->subst)
+					SHQ_SCAN_ERROR("macro '%.*s' is used inside or after a command substitution, parameter expansion or bash specific quoting/arithmetic (`...`, $(...), ${...}, $'...', $[...]), which is not supported with quote_macros, move this logic into a script or set quote_macros 0", (int)(end - start + 1), start);
+				else if (t->subscript && t->ctx != SHQ_COMMENT)
+					SHQ_SCAN_ERROR("macro '%.*s' is used inside an array subscript. If /bin/sh is bash, it evaluates the subscript arithmetically, which runs commands like 'a[$(cmd)]' despite the quoting, move this logic into a script or set quote_macros 0", (int)(end - start + 1), start);
+				shq_value_inserted(t);
+			}
+		}
+		p = end + 1;
+	}
+
+	/* a comment runs until the end of the line, so it is always terminated */
+	if (t->ctx == SHQ_SINGLE || t->ctx == SHQ_DOUBLE)
+		SHQ_SCAN_ERROR("command line has unbalanced %s quotes", t->ctx == SHQ_SINGLE ? "single" : "double");
+
+	return ret;
+}
+
+#undef SHQ_SCAN_ERROR
+
+/*
+ * Whether the command line contains a bash arithmetic context together
+ * with a macro, in any order. Used by process_macros_r() as defense in
+ * depth for command lines that were not validated.
+ */
+static int shq_template_has_arith(const char *command_line)
+{
+	struct shq_tracker t = SHQ_TRACKER_INIT;
+	int has_macro;
+
+	shq_scan_template(command_line, &t, NULL, &has_macro);
+	return t.arith != NULL && has_macro;
+}
+
+int validate_quoted_command_line(const char *command_line, char **error)
+{
+	struct shq_tracker t = SHQ_TRACKER_INIT;
+	int has_macro;
+
+	if (error)
+		*error = NULL;
+	if (command_line == NULL)
+		return OK;
+
+	if (shq_scan_template(command_line, &t, error, &has_macro) != OK)
+		return ERROR;
+
+	/*
+	 * bash evaluates values in arithmetic contexts again, which runs
+	 * commands from array subscripts like 'a[$(cmd)]' despite the quoting.
+	 * The value may also reach the arithmetic context through a variable
+	 * assigned before it ("X=$ARG1$; [[ $X -gt 1 ]]"), so such command
+	 * lines must not contain any macro, no matter where.
+	 */
+	if (t.arith != NULL && has_macro) {
+		if (error)
+			nm_asprintf(error, "it uses '%s' together with macros. If /bin/sh is bash, it evaluates values there arithmetically (also when they are stored in a variable first), which runs commands from array subscripts like 'a[$(cmd)]' despite the quoting. Bash arithmetic ([[ ]], (( )), let, declare, typeset, local, $((...)), $[...], ${...}, a[...]=) can not be used in command lines with quote_macros, move this logic into a script or set quote_macros 0", t.arith);
+		return ERROR;
+	}
+
+	return OK;
+}
+
+
 /*
  * replace macros in notification commands with their values,
  * the thread-safe version
@@ -2337,9 +2786,16 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 	int result = OK;
 	int free_macro = FALSE;
 	int macro_options = 0;
+	int shell_quote = (options & SHELL_QUOTE_MACRO_CHARS) ? TRUE : FALSE;
+	int shq_arith_line = FALSE;
+	struct shq_tracker shq = SHQ_TRACKER_INIT;
 
 	if (output_buffer == NULL || input_buffer == NULL)
 		return ERROR;
+
+	/* bash arithmetic anywhere in the command line taints every macro, see below */
+	if (shell_quote)
+		shq_arith_line = shq_template_has_arith(input_buffer);
 
 	*output_buffer = nm_strdup("");
 	in_macro = FALSE;
@@ -2371,6 +2827,7 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 			/* add the plain text to the end of the already processed buffer */
 			*output_buffer = nm_realloc(*output_buffer, strlen(*output_buffer) + strlen(temp_buffer) + 1);
 			strcat(*output_buffer, temp_buffer);
+			shq_track(&shq, temp_buffer, strlen(temp_buffer));
 
 			log_debug_info(DEBUGL_MACROS, 2, "  Not currently in macro.  Running output (%lu): '%s'\n", (unsigned long)strlen(*output_buffer), *output_buffer);
 			in_macro = TRUE;
@@ -2382,6 +2839,7 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 			log_debug_info(DEBUGL_MACROS, 2, "  Escaped $.  Running output (%lu): '%s'\n", (unsigned long)strlen(*output_buffer), *output_buffer);
 			*output_buffer = nm_realloc(*output_buffer, strlen(*output_buffer) + 2);
 			strcat(*output_buffer, "$");
+			shq_track(&shq, "$", 1);
 			in_macro = FALSE;
 			continue;
 		}
@@ -2405,18 +2863,80 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 			*output_buffer = nm_realloc(*output_buffer, strlen(*output_buffer) + strlen(temp_buffer) + 3);
 			strcat(*output_buffer, "$");
 			strcat(*output_buffer, temp_buffer);
+			shq_track(&shq, "$", 1);
+			shq_track(&shq, temp_buffer, strlen(temp_buffer));
 
 			/* if we still do not reach the end of string */
-			if (buf_ptr)
+			if (buf_ptr) {
 				strcat(*output_buffer, "$");
+				shq_track(&shq, "$", 1);
+			}
 
 			in_macro = FALSE;
 			continue;
 		}
 
+		/* insert shell-quoted macro (every macro value, including $USERn$, is data) */
+		if (shell_quote) {
+			char *quoted_macro = NULL;
+			size_t out_len = strlen(*output_buffer);
+
+			/*
+			 * illegal_macro_output_chars are deliberately NOT stripped here:
+			 * the quoted value cannot change the shell syntax anyway, so
+			 * passwords, aliases or plugin output arrive unmodified.
+			 * shell_quote_macro() still removes control characters.
+			 */
+
+			/*
+			 * A template backslash directly in front of the macro would
+			 * escape the first character of the quoted value, drop it.
+			 */
+			if (shq.escaped && out_len > 0 && (*output_buffer)[out_len - 1] == '\\')
+				(*output_buffer)[--out_len] = '\0';
+
+			/*
+			 * A literal template '$' (written as $$) directly in front of
+			 * the macro would form an expansion together with the value,
+			 * e.g. "$" + "(id)" -> "$(id)" or bash's $'...'. Escape it.
+			 */
+			if (shq.prev_dollar && shq.ctx != SHQ_SINGLE && out_len > 0 && (*output_buffer)[out_len - 1] == '$') {
+				*output_buffer = nm_realloc(*output_buffer, out_len + 2);
+				(*output_buffer)[out_len - 1] = '\\';
+				(*output_buffer)[out_len] = '$';
+				(*output_buffer)[++out_len] = '\0';
+			}
+			shq_value_inserted(&shq);
+
+			if ((shq.subst || shq_arith_line || shq.subscript) && shq.ctx != SHQ_COMMENT) {
+				/*
+				 * Defense in depth: validate_quoted_command_line() rejects such
+				 * command lines at config load. Inside a command substitution
+				 * the value would be parsed by a second shell, and bash
+				 * evaluates arithmetic contexts (including array subscripts)
+				 * again, even if the value is stored in a variable before the
+				 * arithmetic context, so never insert it.
+				 */
+				nm_log(NSLOG_RUNTIME_WARNING, "Warning: Macro '$%s$' is used inside or after a command substitution, parameter expansion, bash specific quoting or arithmetic context, its value was not inserted into the quoted command line\n", temp_buffer);
+				quoted_macro = shell_quote_macro(NULL, shq.ctx);
+			} else {
+				/* inside a comment the value is ignored by the shell, quote it like an unquoted one */
+				quoted_macro = shell_quote_macro(selected_macro, shq.ctx == SHQ_COMMENT ? SHQ_UNQUOTED : shq.ctx);
+			}
+			*output_buffer = nm_realloc(*output_buffer, out_len + strlen(quoted_macro) + 1);
+			strcat(*output_buffer, quoted_macro);
+			nm_free(quoted_macro);
+
+			if (free_macro == TRUE)
+				nm_free(selected_macro);
+
+			log_debug_info(DEBUGL_MACROS, 2, "  Shell-quoted macro.  Running output (%lu): '%s'\n", (unsigned long)strlen(*output_buffer), *output_buffer);
+		}
+
 		/* insert macro */
-		if (selected_macro != NULL) {
+		else if (selected_macro != NULL) {
 			size_t offset = strlen(*output_buffer);
+
 			log_debug_info(DEBUGL_MACROS, 2, "  Processed '%s', Free: %d,  Cleaning options: %d\n", temp_buffer, free_macro, options);
 
 			/* URL encode the macro if requested - this allocates new memory */

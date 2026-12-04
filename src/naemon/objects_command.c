@@ -53,6 +53,7 @@ command *create_command(const char *name, const char *value)
 	/* assign vars */
 	new_command->name = nm_strdup(name);
 	new_command->command_line = nm_strdup(value);
+	new_command->quote_macros = -1;
 
 	return new_command;
 }
@@ -117,6 +118,8 @@ void nm_fcache_command(struct nm_writebuf *wb, const command *temp_command)
 	nm_wb_lit(wb, "define command {\n");
 	fc_str(wb, "command_name", temp_command->name);
 	fc_str(wb, "command_line", temp_command->command_line);
+	if (temp_command->quote_macros >= 0)
+		fc_int(wb, "quote_macros", temp_command->quote_macros);
 	nm_wb_lit(wb, "\t}\n\n");
 }
 
