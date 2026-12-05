@@ -218,6 +218,15 @@ typedef struct nagios_macros nagios_macros;
  * with old modules. */
 #define ESCAPE_MACRO_CHARS              2
 #define URL_ENCODE_MACRO_CHARS		4
+/*
+ * Simple command mode (quote_macros): the input must be a program path
+ * followed by arguments. It is split into words, every macro value
+ * (including $USERn$) is inserted into its word and every word is emitted
+ * in single quotes, so macro values can never be interpreted by a shell.
+ * process_macros_r() returns ERROR (and an empty string) if the input is
+ * no simple command, see validate_quoted_command_line().
+ */
+#define SHELL_QUOTE_MACRO_CHARS         8
 
 
 /****************** MACRO FUNCTIONS ******************/
@@ -238,6 +247,21 @@ int process_macros_r(nagios_macros *mac, char *, char **, int);
 /* given a raw command line, determine the actual command to run */
 int get_raw_command_line_r(nagios_macros *mac, command *, char *, char **, int);
 int process_command_line_r(nagios_macros *mac, command *, char *, char **, int, int, const char *);
+
+/*
+ * Returns base_options, plus SHELL_QUOTE_MACRO_CHARS if macro values
+ * must be shell-quoted when expanding the given command (either via the
+ * command's quote_macros attribute or the global quote_command_macros).
+ */
+int command_macro_options(const command *cmd, int base_options);
+
+/*
+ * Checks if a command line template is a simple command that can be used
+ * with SHELL_QUOTE_MACRO_CHARS. Returns OK or ERROR, in which case *error
+ * (if not NULL) is set to a newly allocated description starting with
+ * "it", e.g. "it contains '|'. ...".
+ */
+int validate_quoted_command_line(const char *command_line, char **error);
 
 /*
  * These functions updates *mac with the values from

@@ -9,6 +9,8 @@
 #include "nm_alloc.h"
 #include "broker.h"
 #include <string.h>
+#include <ctype.h>
+#include <stdarg.h>
 #include <glib.h>
 
 static char *macro_x_names[MACRO_X_COUNT]; /* the macro names */
@@ -182,7 +184,16 @@ int get_raw_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char
 
 		/* ADDED 01/29/04 EG */
 		/* process any macros we find in the argument */
-		process_macros_r(mac, temp_arg, &arg_buffer, macro_options);
+		/*
+		 * With SHELL_QUOTE_MACRO_CHARS arguments are values, not shell
+		 * code: macros inside them are expanded verbatim (no quoting, no
+		 * stripping of illegal chars), the whole $ARGn$ value is quoted
+		 * when it gets inserted into the command line.
+		 */
+		if (macro_options & SHELL_QUOTE_MACRO_CHARS)
+			process_macros_r(mac, temp_arg, &arg_buffer, macro_options & ~(SHELL_QUOTE_MACRO_CHARS | STRIP_ILLEGAL_MACRO_CHARS | ESCAPE_MACRO_CHARS));
+		else
+			process_macros_r(mac, temp_arg, &arg_buffer, macro_options);
 
 		mac->argv[x] = arg_buffer;
 	}
@@ -197,6 +208,14 @@ int get_raw_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char
 int process_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char **processed, int macro_options, int debug_type, const char *what)
 {
 	char *raw = NULL;
+	int result;
+
+	/*
+	 * shell-quote macro values if enabled for this command (quote_macros or
+	 * quote_command_macros). This is the single place where command lines
+	 * get the quoting option, so every caller (core and NEB modules) gets it.
+	 */
+	macro_options = command_macro_options(cmd_ptr, macro_options);
 
 	*processed = NULL;
 	get_raw_command_line_r(mac, cmd_ptr, cmd, &raw, macro_options);
@@ -204,10 +223,13 @@ int process_command_line_r(nagios_macros *mac, command *cmd_ptr, char *cmd, char
 		return ERROR;
 
 	log_debug_info(debug_type, 2, "Raw %s command line: %s\n", what, raw);
-	process_macros_r(mac, raw, processed, macro_options);
+	result = process_macros_r(mac, raw, processed, macro_options);
 	nm_free(raw);
-	if (*processed == NULL)
+	/* with quote_macros an invalid command line is not executed at all */
+	if (result != OK || *processed == NULL) {
+		nm_free(*processed);
 		return ERROR;
+	}
 
 	log_debug_info(debug_type, 2, "Processed %s command line: %s\n", what, *processed);
 	return OK;
@@ -2321,6 +2343,308 @@ static int grab_macro_value_r(nagios_macros *mac, char *macro_buffer, char **out
 }
 
 
+/******************************************************************/
+/********************* SHELL QUOTING FUNCTIONS ********************/
+/******************************************************************/
+
+/*
+ * Simple command mode, used for commands with quote_macros enabled.
+ *
+ * The command line template must be a program followed by arguments, e.g.
+ *   $USER1$/check_ping -H $HOSTADDRESS$ -w '$ARG1$' --name "Host $HOSTNAME$"
+ * It is split into words the way the shell does: whitespace separates
+ * words, single quotes, double quotes and backslashes only group characters
+ * and are removed. Macros are replaced by their values (unmodified, except
+ * for control characters) inside their word. Every word is then emitted in
+ * single quotes:
+ *   '/usr/lib/nagios/plugins/check_ping' '-H' '127.0.0.1; reboot' ...
+ * Whoever executes this string - execvp() via runcmd_cmd2strv(), /bin/sh
+ * (dash, bash in any locale), shelltoken in mod-gearman-worker-go - sees
+ * nothing but a list of quoted words, so a macro value can never be shell
+ * code, whatever it contains.
+ *
+ * Everything else a shell would interpret is rejected, which is the reason
+ * this works without knowing shell specifics: operators (| & ; < > ( )),
+ * command substitutions (`), shell variables ($$ outside single quotes),
+ * comments and line breaks. The first word must be a path (contain a '/')
+ * without macros other than $USERn$, so the shell always executes a file:
+ * never a builtin or keyword like 'let', '[[', 'eval' or 'trap', which would
+ * evaluate their arguments again, and never a program chosen by a value.
+ */
+
+#define SHQ_BETWEEN 0 /* between words */
+#define SHQ_WORD    1 /* inside a word, outside of quotes */
+#define SHQ_SINGLE  2 /* inside '...' */
+#define SHQ_DOUBLE  3 /* inside "..." */
+
+struct shq_state {
+	nagios_macros *mac;  /* NULL: only validate the template */
+	GString *out;        /* the quoted command line */
+	GString *word;       /* the current word, without quotes */
+	int ctx;             /* one of SHQ_* */
+	int words;           /* number of finished words */
+	int keep_word;       /* the word has quotes or literal text, keep it even if empty */
+	int has_slash;       /* the word has a literal '/' */
+	char *error;
+};
+
+/* append a word to the command line in single quotes ("escapeshellarg") */
+static void shq_append_quoted(GString *out, const char *word)
+{
+	const char *p;
+
+	g_string_append_c(out, '\'');
+	for (p = word; *p; p++) {
+		/*
+		 * a single quote or backslash is never placed inside single quotes,
+		 * but in a short double quoted segment, as shelltoken (used by
+		 * mod-gearman-worker-go) treats a backslash inside single quotes
+		 * as an escape character
+		 */
+		if (*p == '\'')
+			g_string_append(out, "'\"'\"'");
+		else if (*p == '\\')
+			g_string_append(out, "'\"\\\\\"'");
+		else
+			g_string_append_c(out, *p);
+	}
+	g_string_append_c(out, '\'');
+}
+
+static int shq_fail(struct shq_state *s, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (s->error == NULL) {
+		va_start(ap, fmt);
+		if (vasprintf(&s->error, fmt, ap) < 0)
+			s->error = NULL;
+		va_end(ap);
+	}
+	return ERROR;
+}
+
+/* the current word is complete */
+static int shq_end_word(struct shq_state *s)
+{
+	if (s->words == 0) {
+		if (!s->has_slash)
+			return shq_fail(s, "its first word '%s' is no path. The program must be given with a '/' (e.g. /usr/bin/php or $USER1$/check_ping), so the shell can not run a builtin like 'let' or 'eval' instead", s->word->str);
+		if (strchr(s->word->str, '=') != NULL)
+			return shq_fail(s, "its first word '%s' contains a '='. Environment variable assignments are not supported", s->word->str);
+	}
+
+	/* like in the shell, an unquoted macro without value is no argument */
+	if (s->word->len > 0 || s->keep_word) {
+		if (s->out != NULL) {
+			if (s->words > 0)
+				g_string_append_c(s->out, ' ');
+			shq_append_quoted(s->out, s->word->str);
+		}
+		s->words++;
+	}
+
+	g_string_truncate(s->word, 0);
+	s->keep_word = FALSE;
+	s->has_slash = FALSE;
+	s->ctx = SHQ_BETWEEN;
+	return OK;
+}
+
+static int shq_is_user_macro(const char *name, size_t len)
+{
+	size_t i;
+
+	if (len <= 4 || strncmp(name, "USER", 4))
+		return FALSE;
+	for (i = 4; i < len; i++) {
+		if (!isdigit((unsigned char)name[i]))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/* append the value of the macro name[0..len-1] to the current word */
+static int shq_add_macro(struct shq_state *s, const char *name, size_t len)
+{
+	char *macro_name, *value = NULL;
+	const char *p;
+	int clean_options = 0, free_macro = FALSE;
+
+	if (s->words == 0 && !shq_is_user_macro(name, len))
+		return shq_fail(s, "its first word contains the macro '$%.*s$'. The program must not depend on macros other than $USERn$, otherwise a value could choose the program", (int)len, name);
+
+	if (s->mac == NULL)
+		return OK;
+
+	macro_name = nm_strndup(name, len);
+	if (grab_macro_value_r(s->mac, macro_name, &value, &clean_options, &free_macro) == OK) {
+		/*
+		 * illegal_macro_output_chars are not stripped, the quoting makes
+		 * every value safe. Control characters are removed, they could
+		 * break line based protocols like the one of mod_gearman.
+		 */
+		for (p = value; p && *p; p++) {
+			if ((unsigned char)*p >= 0x20 && *p != 0x7f)
+				g_string_append_c(s->word, *p);
+		}
+	} else {
+		/* unknown macros are kept verbatim, like process_macros_r() does */
+		g_string_append_c(s->word, '$');
+		g_string_append_len(s->word, name, len);
+		g_string_append_c(s->word, '$');
+	}
+	if (free_macro)
+		nm_free(value);
+	nm_free(macro_name);
+	return OK;
+}
+
+/* append a literal character of the template to the current word */
+static void shq_add_char(struct shq_state *s, char c)
+{
+	g_string_append_c(s->word, c);
+	s->keep_word = TRUE;
+	if (c == '/')
+		s->has_slash = TRUE;
+}
+
+/*
+ * Splits the template into words, expands the macros and returns the quoted
+ * command line in *output (if mac is not NULL). Returns ERROR, with a
+ * description in *error, if the template is no simple command.
+ */
+static int shq_process(nagios_macros *mac, const char *template, char **output, char **error)
+{
+	struct shq_state s = { .mac = mac, .ctx = SHQ_BETWEEN };
+	const char *p;
+	int result = OK;
+
+	s.word = g_string_new(NULL);
+	if (output != NULL)
+		s.out = g_string_new(NULL);
+
+	/* a line break ends a command for the shell and the mod_gearman protocol */
+	if (strpbrk(template, "\r\n") != NULL)
+		result = shq_fail(&s, "it contains a line break");
+
+	for (p = template; *p && result == OK; p++) {
+		char c = *p;
+
+		/* macros are replaced in every context, like process_macros_r() does */
+		if (c == '$') {
+			const char *end = strchr(p + 1, '$');
+
+			if (end == NULL) {
+				result = shq_fail(&s, "it contains a '$' without a closing '$'. Shell variables are not supported, write '$$' inside single quotes for a literal $");
+				break;
+			}
+			if (end == p + 1) {
+				if (s.ctx != SHQ_SINGLE)
+					result = shq_fail(&s, "it contains '$$' outside of single quotes, which the shell would expand. Shell variables are not supported, write '$$' inside single quotes for a literal $");
+				else
+					shq_add_char(&s, '$');
+			} else {
+				result = shq_add_macro(&s, p + 1, end - p - 1);
+				if (s.ctx == SHQ_BETWEEN)
+					s.ctx = SHQ_WORD;
+			}
+			p = end;
+			continue;
+		}
+
+		switch (s.ctx) {
+		case SHQ_SINGLE:
+			if (c == '\'')
+				s.ctx = SHQ_WORD;
+			else
+				shq_add_char(&s, c);
+			break;
+
+		case SHQ_DOUBLE:
+			if (c == '"') {
+				s.ctx = SHQ_WORD;
+			} else if (c == '`') {
+				result = shq_fail(&s, "it contains a command substitution (`), which is not supported");
+			} else if (c == '\\' && p[1] == '$') {
+				result = shq_fail(&s, "it contains a backslash before '$', which is not supported. Write '$$' inside single quotes for a literal $");
+			} else if (c == '\\' && (p[1] == '\\' || p[1] == '"' || p[1] == '`')) {
+				shq_add_char(&s, *++p);
+			} else {
+				/* other backslashes are literal inside double quotes, e.g. "\n" */
+				shq_add_char(&s, c);
+			}
+			break;
+
+		default: /* SHQ_BETWEEN or SHQ_WORD */
+			if (c == ' ' || c == '\t') {
+				if (s.ctx == SHQ_WORD)
+					result = shq_end_word(&s);
+			} else if (c == '#' && s.ctx == SHQ_BETWEEN) {
+				result = shq_fail(&s, "it contains a comment (#), which is not supported");
+			} else if (strchr("|&;<>()`", c) != NULL) {
+				result = shq_fail(&s, "it contains '%c'. Only a program followed by arguments is supported, shell syntax like pipes, redirections, command lists or substitutions is not, move this logic into a script or set quote_macros 0", c);
+			} else if (c == '\\' && (p[1] == '\0' || p[1] == '$')) {
+				result = shq_fail(&s, p[1] ? "it contains a backslash before '$', which is not supported. Write '$$' inside single quotes for a literal $" : "it ends with a backslash");
+			} else {
+				if (c == '\'')
+					s.ctx = SHQ_SINGLE;
+				else if (c == '"')
+					s.ctx = SHQ_DOUBLE;
+				else
+					shq_add_char(&s, c == '\\' ? *++p : c);
+				if (s.ctx == SHQ_BETWEEN)
+					s.ctx = SHQ_WORD;
+				else if (s.ctx != SHQ_WORD)
+					s.keep_word = TRUE; /* '' and "" are empty arguments */
+			}
+			break;
+		}
+	}
+
+	if (result == OK && (s.ctx == SHQ_SINGLE || s.ctx == SHQ_DOUBLE))
+		result = shq_fail(&s, "it has unbalanced %s quotes", s.ctx == SHQ_SINGLE ? "single" : "double");
+	if (result == OK && s.ctx == SHQ_WORD)
+		result = shq_end_word(&s);
+	if (result == OK && s.words == 0)
+		result = shq_fail(&s, "it is empty");
+
+	if (output != NULL)
+		*output = (result == OK) ? nm_strdup(s.out->str) : NULL;
+	if (error != NULL)
+		*error = s.error;
+	else
+		free(s.error);
+
+	g_string_free(s.word, TRUE);
+	if (s.out != NULL)
+		g_string_free(s.out, TRUE);
+
+	return result;
+}
+
+int command_macro_options(const command *cmd, int base_options)
+{
+	int quote = quote_command_macros;
+
+	if (cmd != NULL && cmd->quote_macros >= 0)
+		quote = cmd->quote_macros;
+
+	if (quote)
+		return base_options | SHELL_QUOTE_MACRO_CHARS;
+	return base_options & ~SHELL_QUOTE_MACRO_CHARS;
+}
+
+int validate_quoted_command_line(const char *command_line, char **error)
+{
+	if (error)
+		*error = NULL;
+	if (command_line == NULL)
+		return OK;
+	return shq_process(NULL, command_line, NULL, error);
+}
+
+
 /*
  * replace macros in notification commands with their values,
  * the thread-safe version
@@ -2340,6 +2664,23 @@ int process_macros_r(nagios_macros *mac, char *input_buffer, char **output_buffe
 
 	if (output_buffer == NULL || input_buffer == NULL)
 		return ERROR;
+
+	/* simple command mode, see shq_process() */
+	if (options & SHELL_QUOTE_MACRO_CHARS) {
+		char *error = NULL;
+
+		if (shq_process(mac, input_buffer, output_buffer, &error) == OK)
+			return OK;
+
+		/*
+		 * naemon -v rejects such command lines, this only happens for
+		 * callers that bypass the config validation: do not run it.
+		 */
+		nm_log(NSLOG_RUNTIME_WARNING, "Warning: Command line '%s' can not be used with quote_macros, as %s. It is not executed.\n", input_buffer, error ? error : "it is invalid");
+		nm_free(error);
+		*output_buffer = nm_strdup("");
+		return ERROR;
+	}
 
 	*output_buffer = nm_strdup("");
 	in_macro = FALSE;

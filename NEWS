@@ -4,6 +4,17 @@ Breaking changes:
 * increased CURRENT_NEB_API_VERSION to 10, this means you have to recompile your NEB modules.
   nebstruct_contact_notification_method_data gained a recipients member, so the struct
   layout changed.
+
+Features:
+* new command attribute 'quote_macros' and main config option 'quote_command_macros'
+  (default 0). When enabled, a command runs in "simple command mode": its command line
+  must be a program path followed by arguments, and every argument is passed in single
+  quotes, so macro values like $HOSTADDRESS$, custom variables or $ARGn$ can never
+  inject shell code. 'naemon -v' rejects shell syntax (pipes, redirections, $(...),
+  shell variables) in such commands. $USERn$ macros are quoted as well, each $ARGn$
+  becomes exactly one argument and quoted values are not filtered by
+  illegal_macro_output_chars.
+
 Bugfixes:
 * External commands now strip illegal macro output characters when setting
   custom variables. Values from configuration files are preserved.

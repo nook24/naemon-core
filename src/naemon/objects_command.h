@@ -25,6 +25,7 @@ struct command {
 	char    *name;
 	char    *command_line;
 	struct command *next;
+	int     quote_macros; /* -1 = use global quote_command_macros, 0 = off, 1 = on */
 };
 
 struct commandsmember {

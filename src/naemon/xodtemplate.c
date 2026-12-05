@@ -3246,6 +3246,7 @@ static int xodtemplate_resolve_command(xodtemplate_command *this_command)
 		/* apply missing properties from template command... */
 		xod_inherit_str_nohave(this_command, template_command, command_name);
 		xod_inherit_str_nohave(this_command, template_command, command_line);
+		xod_inherit(this_command, template_command, quote_macros);
 	}
 
 	nm_free(template_names);
@@ -5590,6 +5591,9 @@ static int xodtemplate_register_command(void *cmnd, void *discard)
 		return ERROR;
 	}
 
+	if (this_command->have_quote_macros)
+		new_command->quote_macros = this_command->quote_macros;
+
 	return register_command(new_command);
 }
 
@@ -6733,6 +6737,10 @@ static int xodtemplate_add_object_property(char *input)
 			}
 		} else if (!strcmp(variable, "command_line")) {
 			temp_command->command_line = nm_strdup(value);
+		} else if (!strcmp(variable, "quote_macros")) {
+			if (xod_parse_bool(temp_command, quote_macros, value) != OK)
+				return ERROR;
+			temp_command->have_quote_macros = TRUE;
 		} else if (!strcmp(variable, "register"))
 			return xod_parse_bool(temp_command, register_object, value);
 		else {

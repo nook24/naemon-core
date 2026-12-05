@@ -150,6 +150,7 @@ extern int debug_verbosity;
 extern unsigned long max_debug_file_size;
 
 extern int allow_empty_hostgroup_assignment;
+extern int quote_command_macros;
 extern int allow_circular_dependencies;
 extern int host_down_disable_service_checks;
 extern int service_parents_disable_service_checks;

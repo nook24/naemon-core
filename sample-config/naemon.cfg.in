@@ -952,6 +952,10 @@ illegal_object_name_chars=`~!$%^&*|'"<>?,()=
 # handlers, etc.  This DOES NOT affect macros used in service or
 # host check commands. Set an empty value to specify no additional
 # characters; ASCII control characters are always stripped.
+# Commands with quoted macros (see quote_command_macros and the command
+# attribute quote_macros) do NOT apply these characters: their macro values
+# are shell-quoted instead and arrive unmodified, only control characters
+# are removed. Scripts receiving such values must not rely on this filter.
 # The following macros are stripped of the characters you specify:
 #    $HOSTOUTPUT$
 #    $HOSTPERFDATA$
@@ -1061,6 +1065,31 @@ max_debug_file_size=1000000
 #      2     Ignore with a warning
 
 allow_empty_hostgroup_assignment=2
+
+
+
+# QUOTE COMMAND MACROS
+# Run commands in "simple command mode", which makes macro values safe: every
+# value ($HOSTADDRESS$, $HOSTNAME$, $USERn$, $ARGn$, custom variables, plugin
+# output) is passed as data and can never run as shell code.
+# The command line must then be a program followed by arguments:
+# 1) the program must be a path, e.g. $USER1$/check_ping or /usr/bin/php,
+#    without macros other than $USERn$
+# 2) quotes and backslashes group words like in the shell, e.g.
+#    --name "Host $HOSTNAME$" or -p '$USER3$'; '$$' is a literal $
+# 3) shell syntax is not supported: pipes, redirections, ; && $(...) `...`,
+#    shell variables ($$HOME) and comments. naemon -v reports such commands,
+#    move this logic into a script or set "quote_macros 0" for them
+# 4) each $ARGn$ is exactly one argument ("-w 1 -c 2" in one $ARGn$ does not
+#    work), an unquoted macro without value is no argument
+# 5) values are not filtered by illegal_macro_output_chars, only control
+#    characters are removed
+# Programs that pass their arguments to a shell again (sh -c, eval,
+# check_by_ssh -C) are not protected by this.
+# Default for all commands, can be overridden per command with "quote_macros".
+#  0 = insert macro values verbatim (default)
+#  1 = simple command mode
+#quote_command_macros=0
 
 
 
