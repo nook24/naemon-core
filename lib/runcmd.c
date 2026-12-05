@@ -178,7 +178,11 @@ int runcmd_cmd2strv(const char *str, int *out_argc, char **out_argv, int *out_en
 				out_env[env++] = &envz[e];
 				continue;
 			}
-			break;
+			if(have_state(STATE_INVAL))
+				break;
+			/* a word starting with '=' is no variable assignment */
+			continue_env_parsing = 0;
+			continue;
 
 		case '$':
 			if(have_state(STATE_INSQ))
@@ -194,6 +198,14 @@ int runcmd_cmd2strv(const char *str, int *out_argc, char **out_argv, int *out_en
 				del_state(STATE_INSQ);
 				continue;
 			}
+			/* quotes may only be used in values, a quoted variable name
+			 * or word is no variable assignment. Stop here: copying its
+			 * text to envz would make a following variable move out_env[0]
+			 * away from the start of envz, which the caller frees. */
+			if (!have_state(STATE_INVAL)) {
+				continue_env_parsing = 0;
+				continue;
+			}
 			add_state(STATE_INSQ);
 			continue;
 
@@ -202,6 +214,11 @@ int runcmd_cmd2strv(const char *str, int *out_argc, char **out_argv, int *out_en
 				break;
 			if (have_state(STATE_INDQ)) {
 				del_state(STATE_INDQ);
+				continue;
+			}
+			/* see above */
+			if (!have_state(STATE_INVAL)) {
+				continue_env_parsing = 0;
 				continue;
 			}
 			add_state(STATE_INDQ);

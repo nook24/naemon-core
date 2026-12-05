@@ -90,8 +90,43 @@ struct {
 	{ 0, "\"\\$bar is\" very wide open", 4, { "$bar is", "very", "wide", "open", NULL }, 0, { NULL }},
 	{ 0, "TEST=123 BL_AH='BLUB' foo=\"bar bar\" EMPTY= EMPTY2='' /bin/true arg1 arg2 arg3", 4, { "/bin/true", "arg1", "arg2","arg3", NULL }, 10, { "TEST", "123", "BL_AH", "BLUB", "foo", "bar bar", "EMPTY", "", "EMPTY2", "", NULL }},
 	{ RUNCMD_HAS_SHVAR, "TEST=123 TEST2=$TEST:1 /bin/true arg1", 3, { "TEST2=$TEST:1", "/bin/true", "arg1", NULL }, 2, { "TEST", "123", NULL }},
+	{ 0, "A=x\"y z\" /bin/true", 1, { "/bin/true", NULL }, 2, { "A", "xy z", NULL }},
+	/* quotes or '=' outside of a value end the variable assignments, like in the shell */
+	{ 0, "'/bin/true' arg1", 2, { "/bin/true", "arg1", NULL }, 0, { NULL }},
+	{ 0, "'/bin/true'arg1", 1, { "/bin/truearg1", NULL }, 0, { NULL }},
+	{ 0, "\"/bin/true\" arg1", 2, { "/bin/true", "arg1", NULL }, 0, { NULL }},
+	{ RUNCMD_HAS_SHVAR, "=x /bin/true", 2, { "=x", "/bin/true", NULL }, 0, { NULL }},
+	{ 0, "A=1 'B'=2 /bin/true", 2, { "B=2", "/bin/true", NULL }, 2, { "A", "1", NULL }},
+	{ 0, "A=1 B'x'=2 /bin/true", 2, { "Bx=2", "/bin/true", NULL }, 2, { "A", "1", NULL }},
 	{ 0, NULL, 0, { NULL, NULL, NULL }, 0, { NULL }},
 };
+
+struct cases exec_cases[] = {
+	/* a quoted program followed by a word, no environment variables */
+	{"'/bin/echo' srv1", "srv1\n"},
+	{"\"/bin/echo\" srv1", "srv1\n"},
+	{NULL, NULL},
+};
+
+static void test_exec(const char *cmd, const char *expected)
+{
+	int pfd[2] = { -1, -1}, pfderr[2] = { -1, -1};
+	char out[BUF_SIZE];
+	ssize_t len;
+	int fd;
+
+	fd = runcmd_open(cmd, pfd, pfderr);
+	if (fd < 0) {
+		t_fail("runcmd_open(%s) returned failure: %d", cmd, fd);
+		return;
+	}
+	len = read(pfd[0], out, sizeof(out) - 1);
+	out[len > 0 ? len : 0] = 0;
+	ok_str(expected, out, "Running a command should give expected output");
+	close(pfderr[0]);
+	/* closes pfd[0] */
+	runcmd_close(fd);
+}
 
 int main(int argc, char **argv)
 {
@@ -156,16 +191,25 @@ int main(int argc, char **argv)
 			out_argv[out_argc] = NULL;
 			ok_int(result, parse_case[i].ret, parse_case[i].cmd);
 			ok_int(out_argc, parse_case[i].argc_exp, parse_case[i].cmd);
-			for (x = 0; x < parse_case[x].argc_exp && out_argv[x]; x++) {
+			for (x = 0; x < parse_case[i].argc_exp && out_argv[x]; x++) {
 				ok_str(parse_case[i].argv_exp[x], out_argv[x], "argv comparison test");
 			}
 			ok_int(out_envc, parse_case[i].envc_exp, parse_case[i].cmd);
-			for (x = 0; x < parse_case[x].envc_exp; x++) {
+			for (x = 0; x < parse_case[i].envc_exp && x < out_envc; x++) {
 				ok_str(parse_case[i].env_exp[x], out_env[x], "env comparison test");
 			}
 			free(out_argv[0]);
 			free(out_env[0]);
 		}
+	}
+	r2 = t_end();
+	ret = r2 ? r2 : ret;
+	t_reset();
+	t_start("exec with environment and quotes");
+	{
+		int i;
+		for (i = 0; exec_cases[i].input != NULL; i++)
+			test_exec(exec_cases[i].input, exec_cases[i].output);
 	}
 
 	r2 = t_end();

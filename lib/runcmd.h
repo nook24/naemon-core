@@ -89,7 +89,10 @@ extern int runcmd_close(int fd);
  * found in the command.
  * @param[in] str The string to convert to an argument vector
  * @param[out] out_argc The number of arguments found
- * @param[out] out_argv The argument vector
+ * @param[out] out_argv The argument vector, out_argv[0] has to be freed
+ * @param[out] out_envc The number of entries in out_env (two per variable)
+ * @param[out] out_env Names and values of the leading variable assignments,
+ * out_env[0] has to be freed
  * @return 0 on (great) success, or a bitmask of failure-codes
  * representing f.e. unclosed quotes, job control or output redirection.
  * See the RUNCMD_HAS_* and their ilk to find out about the flag.
