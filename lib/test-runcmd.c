@@ -98,6 +98,7 @@ struct {
 	{ RUNCMD_HAS_SHVAR, "=x /bin/true", 2, { "=x", "/bin/true", NULL }, 0, { NULL }},
 	{ 0, "A=1 'B'=2 /bin/true", 2, { "B=2", "/bin/true", NULL }, 2, { "A", "1", NULL }},
 	{ 0, "A=1 B'x'=2 /bin/true", 2, { "Bx=2", "/bin/true", NULL }, 2, { "A", "1", NULL }},
+	{ 0, "A= B= C= D= E= F= /bin/true", 1, { "/bin/true", NULL }, 12, { "A", "", "B", "", "C", "", "D", "", "E", "", "F", "", NULL }},
 	{ 0, NULL, 0, { NULL, NULL, NULL }, 0, { NULL }},
 };
 
@@ -105,6 +106,9 @@ struct cases exec_cases[] = {
 	/* a quoted program followed by a word, no environment variables */
 	{"'/bin/echo' srv1", "srv1\n"},
 	{"\"/bin/echo\" srv1", "srv1\n"},
+	/* needs two env entries per variable, more than one per 3 characters */
+	{"A=1 B= C= D= E= F= G= H= I= J= K= L= M= N= O= P= Q= R= S= T= U= V= W= X= Y= Z=26 "
+	 "/bin/sh -c 'echo $A $Z'", "1 26\n"},
 	{NULL, NULL},
 };
 
